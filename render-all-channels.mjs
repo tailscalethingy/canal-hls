@@ -1025,7 +1025,7 @@ async function main() {
   const streamStamp = stamp + "-" + String(Math.floor(startAt / 1000) % 100000);
   const liveUrlFor = (slug) => liveBase
     ? liveBase + "/hls/" + slug + "/" + streamStamp + "/index.m3u8"
-    : liveArchive ? "https://archive.org/download/" + slug + "-" + streamStamp + "/index.m3u8?live=1" : null;
+    : liveArchive ? "https://archive.org/download/" + slug + "-" + streamStamp + "/index.m3u8" : null;
   const expiresAt = startAt + durationSec * 1000;
   console.log("window: " + new Date(startAt).toISOString() + " → " + new Date(expiresAt).toISOString() + " (" + durationSec + "s) stamp " + stamp);
 
@@ -1080,23 +1080,17 @@ async function main() {
     let liveUrl = null;
     if (liveBase || liveArchive) {
       liveUrl = liveUrlFor(slug);
-      try {
-        const pr = await fetch(firebase + "/channels/" + encodeURIComponent(id) + "/hls.json", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: liveUrl, startAt, expiresAt }),
-        });
-        console.log(id + ": pointed live HLS at " + liveUrl + " HTTP " + pr.status);
-        if (!pr.ok) console.error(id + ": announce PATCH failed HTTP " + pr.status);
-      } catch (e) {
-        console.error(id + ": announce PATCH failed (" + e.message + ") — streaming anyway");
-      }
+      // Do NOT point Firebase at the URL yet: players that connect before the
+      // first chunk is being served fail permanently. The renderer PATCHes
+      // hls itself (see --firebase/--channel-id below) once the first chunk
+      // is verifiably visible at the announced URL, and logs the ready line.
+      console.log(id + ": will point live HLS at " + liveUrl + " once the first chunk is live");
     }
     const rArgs = [renderer, mFile, "--out", cOut, "--start-at", new Date(startAt).toISOString()];
     const font = opt("--font", null);
     if (font) rArgs.push("--font", font);
-    if (liveBase) rArgs.push("--live-upload", liveBase, "--channel", slug, "--window-stamp", streamStamp);
-    else if (liveArchive) rArgs.push("--live-archive", "1", "--channel", slug, "--window-stamp", streamStamp);
+    if (liveBase) rArgs.push("--live-upload", liveBase, "--channel", slug, "--window-stamp", streamStamp, "--firebase", firebase, "--channel-id", id);
+    else if (liveArchive) rArgs.push("--live-archive", "1", "--channel", slug, "--window-stamp", streamStamp, "--firebase", firebase, "--channel-id", id);
     if (flag("--dry-run")) rArgs.push("--dry-run");
     const r = spawnSync(process.execPath, rArgs, { stdio: "inherit", timeout: 5 * 3600 * 1000 });
     if (r.status === 0) {
