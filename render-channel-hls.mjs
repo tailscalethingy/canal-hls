@@ -48,11 +48,11 @@ const LIVE_ARCHIVE = flag("--live-archive");
 const ANNOUNCE_FIREBASE = String(opt("--firebase", "") || "").replace(/\/+$/, "");
 const ANNOUNCE_CHANNEL = String(opt("--channel-id", "") || "");
 // Announce "ready" only once this many chunks are actually being served
-// (default 30 = ~3min at 6s segments): IA serving advances in bursty sync
+// (default 20 = ~2min at 6s segments): IA serving advances in bursty sync
 // batches minutes apart, so a player joining at the first chunk drains its
-// buffer in one segment and freezes at the edge. Joining with ~3min of
+// buffer in one segment and freezes at the edge. Joining with ~2min of
 // already-served buffer keeps playback progressing between sync batches.
-const LIVE_BUFFER_CHUNKS = Math.max(1, parseInt(opt("--live-buffer-chunks", process.env.HLS_LIVE_BUFFER_CHUNKS || "30"), 10) || 30);
+const LIVE_BUFFER_CHUNKS = Math.max(1, parseInt(opt("--live-buffer-chunks", process.env.HLS_LIVE_BUFFER_CHUNKS || "20"), 10) || 20);
 
 function fail(msg) { console.error("render-channel-hls: " + msg); process.exit(1); }
 function warn(msg) { console.warn("warning: " + msg); }
@@ -349,18 +349,44 @@ async function putLive(key, body, type) {
       },
       body,
     });
-    if (!res.ok) throw new Error("PUT s3.us.archive.org/" + LIVE_ID + "/" + file + " HTTP " + res.status + " " + (await res.text().catch(() => "")).slice(0, 200));
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      const err = new Error("PUT s3.us.archive.org/" + LIVE_ID + "/" + file + " HTTP " + res.status + " " + txt.slice(0, 200));
+      err.status = res.status;
+      const ra = parseInt(res.headers.get("retry-after") || "", 10);
+      if (isFinite(ra)) err.retryAfter = ra;
+      throw err;
+    }
     return res;
   }
   const res = await fetch(LIVE + "/hls/" + key, { method: "PUT", headers: liveHeaders(type), body });
-  if (!res.ok) throw new Error("PUT /hls/" + key + " HTTP " + res.status + " " + (await res.text().catch(() => "")).slice(0, 200));
+  if (!res.ok) {
+    const txt = await res.text().catch(() => "");
+    const err = new Error("PUT /hls/" + key + " HTTP " + res.status + " " + txt.slice(0, 200));
+    err.status = res.status;
+    const ra = parseInt(res.headers.get("retry-after") || "", 10);
+    if (isFinite(ra)) err.retryAfter = ra;
+    throw err;
+  }
   return res;
 }
-async function putLiveRetry(key, body, type, tries = 4) {
+async function putLiveRetry(key, body, type, tries = 12) {
+  // IA intermittently 429/503s under parallel load; a few seconds of retries
+  // was enough to kill a whole channel leg at segment-end flush. Back off
+  // exponentially (honouring Retry-After) for up to ~4 min per file instead —
+  // encoding continues meanwhile, the pump catches up when IA recovers.
   let lastErr = null;
   for (let i = 0; i < tries; i++) {
     try { return await putLive(key, body, type); }
-    catch (e) { lastErr = e; if (i < tries - 1) await new Promise((r) => setTimeout(r, 1000 * (i + 1))); }
+    catch (e) {
+      lastErr = e;
+      if (i < tries - 1) {
+        let wait = Math.min(30000, 1000 * Math.pow(2, i)) + Math.floor(Math.random() * 500);
+        if (e && isFinite(e.retryAfter)) wait = Math.min(60000, Math.max(wait, e.retryAfter * 1000));
+        if (i >= 1) warn("live upload retrying " + key + " (attempt " + (i + 1) + "/" + tries + ", HTTP " + ((e && e.status) || "?") + ") — " + ((e && e.message) || e));
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
   }
   throw lastErr;
 }
