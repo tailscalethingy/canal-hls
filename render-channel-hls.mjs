@@ -29,7 +29,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const args = process.argv.slice(2);
-const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id", "--live-buffer-chunks", "--live-direct-url"]);
+const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id", "--live-buffer-chunks", "--live-direct-url", "--live-item"]);
 let manifestPath = null;
 for (let i = 0; i < args.length; i++) {
   if (VALUE_FLAGS.has(args[i])) { i++; continue; }
@@ -81,7 +81,18 @@ const imageDir = path.join(workDir, "images");
 const BUG_LOCAL = new Map(); // remote bug URL -> downloaded local file
 const LIVE_STAMP = opt("--window-stamp", new Date(startAt).toISOString().slice(0, 10).replace(/-/g, "") + "-" + String(Math.floor(startAt / 1000) % 100000));
 const LIVE_PREFIX = channelSlug + "/" + LIVE_STAMP;
-const LIVE_ID = channelSlug + "-" + LIVE_STAMP;
+// Persistent-item mode (--live-item <id>, set by render-all when
+// HLS_LIVE_PERSISTENT=1): one established IA item per channel (e.g.
+// "<slug>-live") reused for every window instead of a brand-new item per
+// window. New items sit in IA quarantine/pending ("no longer available"
+// details page, servers_unavailable) for their first hours; an established
+// item skips that entirely and the player URL never changes. Chunk names
+// get the window stamp prefixed so CDN caches can never serve a previous
+// window's same-named chunk. Default (no --live-item) keeps the proven
+// per-window item behaviour.
+const LIVE_ITEM_OVERRIDE = String(opt("--live-item", "") || "").trim();
+const LIVE_ID = LIVE_ITEM_OVERRIDE || channelSlug + "-" + LIVE_STAMP;
+const LIVE_UNIQUE_CHUNKS = !!LIVE_ITEM_OVERRIDE;
 // Player-facing playlist URL. Always archive.org/download/... for IA: it is
 // the proven-playable URL in VLC/hls.js, and the workflow point job PATCHes
 // the same form at leg end. The direct item-server URL is used only as an
@@ -105,7 +116,7 @@ let liveUploadError = null;
 // corrected by the segment-close handler before/after the entry is created.
 function enqueueLiveUpload(item) {
   const task = async () => {
-    const name = String(liveNextChunk).padStart(5, "0") + ".ts";
+    const name = (LIVE_UNIQUE_CHUNKS ? LIVE_STAMP + "-" : "") + String(liveNextChunk).padStart(5, "0") + ".ts";
     const entry = { name, duration: item.duration || SEG_SEC, discontinuity: !!item.discontinuity };
     await putLiveRetry(LIVE_PREFIX + "/" + name, fs.readFileSync(item.local), "video/mp2t");
     item.entry = entry;
