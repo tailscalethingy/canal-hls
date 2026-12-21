@@ -97,6 +97,28 @@ let LIVE_URL = LIVE_ARCHIVE
 const LIVE_DIRECT = String(opt("--live-direct-url", process.env.HLS_LIVE_DIRECT_URL || "1")).toLowerCase() !== "0";
 const liveEntries = []; // {name, duration, discontinuity}
 let liveNextChunk = 0;
+let liveUploadChain = Promise.resolve();
+let liveUploadError = null;
+// Single background worker uploading queued chunks in order (chunk PUT ->
+// playlist publish). Segments enqueue chunks as ffmpeg writes them and start
+// encoding the next programme immediately when ffmpeg closes, instead of
+// idling with the encoder stopped while the previous segment's backlog
+// uploads. item = {local, duration, discontinuity, entry?}; duration may be
+// corrected by the segment-close handler before/after the entry is created.
+function enqueueLiveUpload(item) {
+  const task = async () => {
+    const name = String(liveNextChunk).padStart(5, "0") + ".ts";
+    const entry = { name, duration: item.duration || SEG_SEC, discontinuity: !!item.discontinuity };
+    await putLiveRetry(LIVE_PREFIX + "/" + name, fs.readFileSync(item.local), "video/mp2t");
+    item.entry = entry;
+    liveEntries.push(entry);
+    liveNextChunk++;
+    await publishLivePlaylist(false);
+    console.log("  live uploaded " + name);
+  };
+  liveUploadChain = liveUploadChain.then(task).catch((e) => { if (!liveUploadError) liveUploadError = e; });
+  return liveUploadChain;
+}
 let liveVerifyWant = "", liveVerifyBusy = false;
 let liveAnnounced = false;
 let liveDirectUrl = null, liveDirectBase = null, liveDirectTriedAt = 0; // IA item server playlist (fresher than the download CDN)
@@ -600,51 +622,49 @@ async function runStreamingSegment(seg) {
   console.log("• " + label);
   if (DRY) { console.log("  ffmpeg " + args.join(" ")); return; }
   fs.mkdirSync(tmpDir, { recursive: true });
-  const entryStart = liveEntries.length;
-  let uploaded = 0, pumping = false, lastWarn = 0;
+  const segItems = []; // queued chunks of this segment, in encode order
+  let enqueued = 0, lastWarn = 0;
   const listChunks = () => {
     try {
       return fs.readdirSync(tmpDir).filter((n) => /^\d+\.ts$/i.test(n))
         .sort((a, b) => parseInt(a, 10) - parseInt(b, 10)).map((n) => path.join(tmpDir, n));
     } catch (e) { return []; }
   };
-  const uploadOne = async (local, k, duration) => {
-    const name = String(liveNextChunk).padStart(5, "0") + ".ts";
-    const entry = { name, duration: duration || SEG_SEC, discontinuity: k === 0 && entryStart > 0 };
-    await putLiveRetry(LIVE_PREFIX + "/" + name, fs.readFileSync(local), "video/mp2t");
-    liveEntries.push(entry);
-    liveNextChunk++;
-    uploaded++;
-    await publishLivePlaylist(false);
-    console.log("  live uploaded " + name);
+  const enqueueOne = (local, k) => {
+    const item = { local, duration: SEG_SEC, discontinuity: k === 0 && seg._index > 0 };
+    segItems.push(item);
+    enqueueLiveUpload(item);
+    enqueued++;
   };
-  const pump = async (flush) => {
-    if (pumping) return;
-    pumping = true;
+  const pump = () => { // enqueue closed chunks only; uploads drain in background
     try {
       const files = listChunks();
-      const complete = flush ? files.length : Math.max(0, files.length - 1);
-      while (uploaded < complete) await uploadOne(files[uploaded], uploaded, SEG_SEC);
+      const complete = Math.max(0, files.length - 1);
+      while (enqueued < complete) enqueueOne(files[enqueued], enqueued);
     } catch (e) {
       const now = Date.now();
-      if (now - lastWarn > 15000) { warn("live upload retrying (" + e.message + ")"); lastWarn = now; }
-    } finally { pumping = false; }
+      if (now - lastWarn > 15000) { warn("live enqueue retrying (" + e.message + ")"); lastWarn = now; }
+    }
   };
   await new Promise((resolve, reject) => {
     const p = spawn("ffmpeg", args, { stdio: ["ignore", "inherit", "inherit"] });
-    const timer = setInterval(() => { void pump(false); }, 700);
+    const timer = setInterval(pump, 700);
     p.on("error", (e) => { clearInterval(timer); reject(new Error("ffmpeg failed to start (" + e.message + ")")); });
-    p.on("close", async (code) => {
+    p.on("close", (code) => {
       clearInterval(timer);
       if (code !== 0) return reject(new Error(label + " failed with exit code " + code));
       try {
-        while (pumping) await new Promise((r) => setTimeout(r, 100));
         const files = listChunks();
-        while (uploaded < files.length) await uploadOne(files[uploaded], uploaded, SEG_SEC);
+        while (enqueued < files.length) enqueueOne(files[enqueued], enqueued);
         const prog = parseProgPlaylist(path.join(tmpDir, "prog.m3u8"));
-        prog.forEach((pe, k) => { const e = liveEntries[entryStart + k]; if (e) e.duration = pe.duration; });
-        await publishLivePlaylist(false);
-        if (!KEEP_WORK) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} }
+        prog.forEach((pe, k) => {
+          const item = segItems[k];
+          if (item) { item.duration = pe.duration; if (item.entry) item.entry.duration = pe.duration; }
+        });
+        // Do NOT wait for uploads here: the next segment starts encoding now
+        // while the background queue drains. Temp files are removed once
+        // this segment's uploads have drained past this point in the chain.
+        liveUploadChain.then(() => { if (!KEEP_WORK) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} } });
         resolve(0);
       } catch (e) { reject(e); }
     });
@@ -698,6 +718,8 @@ async function uploadAll(out) {
     if (!DRY) await publishLivePlaylist(false);
     for (const s of segs) await runStreamingSegment(s);
     if (!DRY) {
+      await liveUploadChain; // drain background uploads before final publish
+      if (liveUploadError) fail("live upload failed: " + (liveUploadError.message || liveUploadError));
       await publishLivePlaylist(true);
       fs.writeFileSync(path.join(outDir, "index.m3u8"), buildLivePlaylist(true));
       fs.writeFileSync(path.join(outDir, "window.json"), JSON.stringify({
