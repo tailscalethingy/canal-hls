@@ -79,6 +79,8 @@ const LIVE_URL = LIVE_ARCHIVE
   : LIVE ? LIVE + "/hls/" + LIVE_PREFIX + "/index.m3u8" : null;
 const liveEntries = []; // {name, duration, discontinuity}
 let liveNextChunk = 0;
+let liveDirectBase = null; // IA only: https://<d1><dir> learned from metadata, used for absolute segment URLs
+let liveVerifyWant = "", liveVerifyBusy = false;
 
 function parseAtSec(at, prevEnd) {
   if (at == null || at === "") return prevEnd;
@@ -353,13 +355,60 @@ function buildLivePlaylist(final) {
     lines.push("#EXT-X-PROGRAM-DATE-TIME:" + new Date(startAt + cum * 1000).toISOString());
     cum += e.duration || SEG_SEC;
     lines.push("#EXTINF:" + Number(e.duration || SEG_SEC).toFixed(3) + ",");
-    lines.push(e.name);
+    lines.push(liveDirectBase ? liveDirectBase + "/" + e.name : e.name);
   }
   if (final) lines.push("#EXT-X-ENDLIST");
   return lines.join("\n") + "\n";
 }
+async function discoverLiveDirect() {
+  if (!LIVE_ARCHIVE || liveDirectBase) return liveDirectBase;
+  try {
+    const r = await fetch("https://archive.org/metadata/" + LIVE_ID);
+    if (r.ok) {
+      const m = await r.json();
+      if (m && m.d1 && m.dir) {
+        liveDirectBase = "https://" + m.d1 + m.dir;
+        console.log("live direct host: " + liveDirectBase);
+      }
+    }
+  } catch (e) { /* metadata not ready yet; retry on next publish */ }
+  return liveDirectBase;
+}
+async function verifyLiveWorker() {
+  if (liveVerifyBusy) return;
+  liveVerifyBusy = true;
+  try {
+    while (liveVerifyWant) {
+      const want = liveVerifyWant;
+      const t0 = Date.now();
+      let seen = false;
+      while (Date.now() - t0 < 180000) {
+        try {
+          const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store" });
+          if (r.ok && (await r.text()).includes(want)) { seen = true; break; }
+        } catch (e) { /* keep polling */ }
+        if (liveVerifyWant !== want) break;
+        await new Promise((res) => setTimeout(res, 3000));
+      }
+      const lag = Math.round((Date.now() - t0) / 1000);
+      if (seen && lag >= 20) console.log("  note: players can now see " + want + " (IA took ~" + lag + "s to serve the playlist update)");
+      if (!seen && liveVerifyWant === want) {
+        console.log("  WARNING: playlist update " + want + " still not served by IA after 180s — players will lag behind the stream");
+        liveVerifyWant = "";
+      }
+      if (liveVerifyWant === want) liveVerifyWant = "";
+    }
+  } finally { liveVerifyBusy = false; }
+}
+function noteLiveVisible(name) {
+  if (!LIVE_ARCHIVE || !name) return;
+  liveVerifyWant = name;
+  void verifyLiveWorker();
+}
 async function publishLivePlaylist(final) {
+  if (LIVE_ARCHIVE && !liveDirectBase) await discoverLiveDirect();
   await putLiveRetry(LIVE_PREFIX + "/index.m3u8", buildLivePlaylist(final), "application/vnd.apple.mpegurl");
+  if (!final && liveEntries.length) noteLiveVisible(liveEntries[liveEntries.length - 1].name);
 }
 async function checkLiveBase() {
   if (LIVE_ARCHIVE) {
@@ -487,6 +536,10 @@ async function uploadAll(out) {
   await materializeRemoteImages();
   await checkLiveBase();
   if (LIVE || LIVE_ARCHIVE) {
+    // Publish a valid (still empty) EVENT playlist immediately so the announced
+    // URL serves a live playlist from the start — players that connect early
+    // poll it instead of failing on a 404 and giving up.
+    if (!DRY) await publishLivePlaylist(false);
     for (const s of segs) await runStreamingSegment(s);
     if (!DRY) {
       await publishLivePlaylist(true);
