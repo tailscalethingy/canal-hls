@@ -69,6 +69,10 @@ export function gdDirectUrl(input) {
 export function slugSafe(s) {
   return String(s || "channel").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "channel";
 }
+export function tileStartAt(nowMs, tileHours, leadMs) {
+  const tileMs = Math.max(3600000, Math.round(Number(tileHours) || 0) * 3600000);
+  return Math.ceil((nowMs + (leadMs || 0)) / tileMs) * tileMs;
+}
 function bugWindow(bug, total) {
   const mode = bug.showMode || "always";
   let from = 0, to = total;
@@ -994,7 +998,7 @@ function isMain() {
 
 async function main() {
   const argv = process.argv.slice(2);
-  const VALUE_FLAGS = new Set(["--firebase", "--out", "--summary", "--hours", "--max-height", "--bitrate", "--segment-seconds", "--start-hour", "--lead-hours", "--only", "--font", "--renderer", "--start-at", "--live-base", "--live-archive"]);
+  const VALUE_FLAGS = new Set(["--firebase", "--out", "--summary", "--hours", "--max-height", "--bitrate", "--segment-seconds", "--start-hour", "--lead-hours", "--only", "--font", "--renderer", "--start-at", "--live-base", "--live-archive", "--tile-hours"]);
   const opt = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : dflt; };
   const flag = (n) => argv.includes(n);
   const firebase = String(opt("--firebase", process.env.FIREBASE_DB_URL || "")).replace(/\/+$/, "");
@@ -1017,6 +1021,11 @@ async function main() {
   if (startAtOpt) {
     startAt = Date.parse(startAtOpt);
     if (!isFinite(startAt)) { console.error("render-all-channels: --start-at must be an ISO datetime, e.g. 2026-12-22T06:00:00Z"); process.exit(2); }
+  } else if (Number(opt("--tile-hours", "0")) > 0) {
+    // 24/7 tiling: windows are consecutive epoch-aligned blocks of
+    // --tile-hours (set --hours to the same value). The next run (cron every
+    // tile-hours) announces the following block before it starts airing.
+    startAt = tileStartAt(now, Number(opt("--tile-hours", "0")), leadMs);
   } else {
     startAt = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate(), startHour, 0, 0);
     while (startAt < now + leadMs) startAt += 86400000;
