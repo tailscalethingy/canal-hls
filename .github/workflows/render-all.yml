@@ -37,7 +37,7 @@ name: Render all channels HLS (live, parallel)
 on:
   schedule:
     # Daily 04:23 UTC. With --lead-hours 20 the window starts tomorrow 06:00 UTC.
-    - cron: "23 4 * * *"
+    - cron: "23 */8 * * *"
   workflow_dispatch:
     inputs:
       hours:
