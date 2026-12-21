@@ -83,6 +83,7 @@ const liveEntries = []; // {name, duration, discontinuity}
 let liveNextChunk = 0;
 let liveVerifyWant = "", liveVerifyBusy = false;
 let liveAnnounced = false;
+let liveDirectUrl = null, liveDirectTriedAt = 0; // IA item server playlist (fresher than the download CDN)
 
 function parseAtSec(at, prevEnd) {
   if (at == null || at === "") return prevEnd;
@@ -393,6 +394,24 @@ function noteLiveVisible(name) {
   liveVerifyWant = name;
   void verifyLiveWorker();
 }
+async function discoverLiveDirect() {
+  // archive.org/download/... lags (CDN + staging->server sync); the item's own
+  // server (metadata d1+dir) serves the files as soon as they land there, and
+  // download.php reads from that same server — so direct visibility is a good
+  // "players can fetch it now" signal. Used only as an announce probe; the
+  // announced/streamed URLs stay archive.org/download with relative segments.
+  if (!LIVE_ARCHIVE || liveDirectUrl || Date.now() - liveDirectTriedAt < 15000) return;
+  liveDirectTriedAt = Date.now();
+  try {
+    const r = await fetch("https://archive.org/metadata/" + encodeURIComponent(LIVE_ID), { cache: "no-store" });
+    if (!r.ok) return;
+    const md = await r.json();
+    if (md && md.d1 && md.dir) {
+      liveDirectUrl = "https://" + md.d1 + md.dir + "/index.m3u8";
+      console.log("  live announce: direct item server " + liveDirectUrl);
+    }
+  } catch (e) { /* retry next round */ }
+}
 async function announceLiveReady() {
   // Point Firebase (watch page + the logged URL for VLC) at the stream only
   // once players can actually fetch a playlist containing a segment. Players
@@ -402,13 +421,22 @@ async function announceLiveReady() {
   liveAnnounced = true;
   const name = liveEntries.length ? liveEntries[liveEntries.length - 1].name : "";
   const t0 = Date.now();
-  let seen = false, lastProgress = 0;
+  let seen = false, seenVia = "", lastProgress = 0;
   console.log("live announce: polling player URL until first chunk is served" + (name ? " (" + name + ")" : ""));
   while (Date.now() - t0 < 600000) {
     try {
       const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store" });
-      if (r.ok && (!name || (await r.text()).includes(name))) { seen = true; break; }
+      if (r.ok && (!name || (await r.text()).includes(name))) { seen = true; seenVia = "player URL"; break; }
     } catch (e) { /* keep polling */ }
+    if (LIVE_ARCHIVE && name) {
+      await discoverLiveDirect();
+      if (liveDirectUrl) {
+        try {
+          const r2 = await fetch(liveDirectUrl + "?cb=" + Date.now(), { cache: "no-store" });
+          if (r2.ok && (await r2.text()).includes(name)) { seen = true; seenVia = "direct item server"; break; }
+        } catch (e) { /* keep polling */ }
+      }
+    }
     const elapsed = Date.now() - t0;
     if (elapsed - lastProgress >= 60000) {
       lastProgress = elapsed;
@@ -424,7 +452,7 @@ async function announceLiveReady() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: LIVE_URL, startAt, expiresAt }),
     });
-    console.log((seen ? "live ready in players: " : "live announce (chunk not yet visible): ") + LIVE_URL + " (Firebase hls HTTP " + pr.status + " after " + waited + "s)");
+    console.log((seen ? "live ready in players: " : "live announce (chunk not yet visible): ") + LIVE_URL + " (Firebase hls HTTP " + pr.status + " after " + waited + "s" + (seenVia ? ", chunk visible via " + seenVia : "") + ")");
   } catch (e) {
     console.log("live announce PATCH failed (" + e.message + ") — streaming anyway: " + LIVE_URL);
   }
