@@ -83,13 +83,14 @@ const LIVE_STAMP = opt("--window-stamp", new Date(startAt).toISOString().slice(0
 const LIVE_PREFIX = channelSlug + "/" + LIVE_STAMP;
 const LIVE_ID = channelSlug + "-" + LIVE_STAMP;
 // Player-facing playlist URL. For IA this starts as archive.org/download/...
-// and switches to the item's own server (discoverLiveDirect) once known:
-// download.php adds a redirect + CDN/cache layer on every playlist/segment
-// fetch, while the item server serves files as soon as IA's staging sync
-// lands them (observed lag drops from ~60s to sync-only). Disable with
-// --live-direct-url 0 / HLS_LIVE_DIRECT_URL=0. NOTE: the workflow point job
-// still PATCHes the archive.org/download URL from render-all's summary at
-// leg end, by which time the stream is finished — harmless.
+// The announce probes both that URL and the item's own server (direct host,
+// discovered via metadata) and announces whichever host actually serves a
+// playlist containing the target chunk — download.php adds a redirect +
+// cache layer, while the item server 403s until IA finishes syncing the new
+// item, so neither host can be trusted blindly. Direct-host announcing can
+// be disabled with --live-direct-url 0 / HLS_LIVE_DIRECT_URL=0. NOTE: the
+// workflow point job still PATCHes the archive.org/download URL from
+// render-all's summary at leg end, by which time the stream is finished.
 let LIVE_URL = LIVE_ARCHIVE
   ? "https://archive.org/download/" + LIVE_ID + "/index.m3u8"
   : LIVE ? LIVE + "/hls/" + LIVE_PREFIX + "/index.m3u8" : null;
@@ -415,7 +416,7 @@ async function verifyLiveWorker() {
       let seen = false;
       while (Date.now() - t0 < 180000) {
         try {
-          const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store" });
+          const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store", headers: { "User-Agent": "CanalCreator-HLS/1.0" } });
           if (r.ok && (await r.text()).includes(want)) { seen = true; break; }
         } catch (e) { /* keep polling */ }
         if (liveVerifyWant !== want) break;
@@ -439,15 +440,17 @@ function noteLiveVisible(name) {
 async function discoverLiveDirect() {
   // archive.org/download/... lags (CDN + staging->server sync); the item's own
   // server (metadata d1+dir) serves the files as soon as they land there, and
-  // download.php reads from that same server — so direct visibility is a good
-  // "players can fetch it now" signal. Used only as an announce probe; the
-  // announced/streamed URLs stay archive.org/download with relative segments.
-  // Also refreshes liveMetaFiles (metadata API file list) as an extra signal.
+  // download.php reads from that same server. Both hosts are probed
+  // independently; the announce fires only when a PLAYLIST fetched from a host
+  // contains the target chunk, and that host's URL becomes the announced
+  // player URL (segments stay relative). Metadata/chunk probes are diagnostic
+  // only — announcing on them alone sent VLC to URLs IA still 403/404'd.
+  // Also refreshes liveMetaFiles (metadata API file list) as a diagnostic.
   const throttleMs = liveDirectUrl ? 60000 : 15000;
   if (!LIVE_ARCHIVE || Date.now() - liveDirectTriedAt < throttleMs) return;
   liveDirectTriedAt = Date.now();
   try {
-    const r = await fetch("https://archive.org/metadata/" + encodeURIComponent(LIVE_ID), { cache: "no-store" });
+    const r = await fetch("https://archive.org/metadata/" + encodeURIComponent(LIVE_ID), { cache: "no-store", headers: { "User-Agent": "CanalCreator-HLS/1.0" } });
     if (!r.ok) return;
     const md = await r.json();
     if (!md) return;
@@ -456,10 +459,6 @@ async function discoverLiveDirect() {
       liveDirectBase = "https://" + md.d1 + md.dir;
       liveDirectUrl = liveDirectBase + "/index.m3u8";
       console.log("  live announce: direct item server " + liveDirectUrl);
-      if (LIVE_DIRECT && LIVE_URL !== liveDirectUrl) {
-        LIVE_URL = liveDirectUrl;
-        console.log("  live announce: player URL switched to direct item server (skips download.php redirect/cache layer)");
-      }
     }
   } catch (e) { /* retry next round */ }
 }
@@ -478,33 +477,35 @@ async function announceLiveReady() {
   while (Date.now() - t0 < 600000) {
     round++;
     try {
-      const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store" });
+      const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store", headers: { "User-Agent": "CanalCreator-HLS/1.0" } });
       if (!r.ok) pDl = "HTTP " + r.status;
       else {
         const t = await r.text();
         pDl = (t.match(/\.ts\b/g) || []).length + " chunk(s)";
-        if (!name || t.includes(name)) { seen = true; seenVia = "player URL"; break; }
+        if (!name || t.includes(name)) { seen = true; seenVia = "archive.org/download playlist"; break; }
       }
     } catch (e) { pDl = "err " + e.message; }
     if (LIVE_ARCHIVE && name) {
       await discoverLiveDirect();
       pMeta = liveMetaFiles.includes(name) ? "has " + name : liveMetaFiles.length + " file(s), no " + name;
-      if (liveMetaFiles.includes(name)) { seen = true; seenVia = "metadata file list"; break; }
       if (liveDirectUrl) {
         try {
-          const r2 = await fetch(liveDirectUrl + "?cb=" + Date.now(), { cache: "no-store" });
+          const r2 = await fetch(liveDirectUrl + "?cb=" + Date.now(), { cache: "no-store", headers: { "User-Agent": "CanalCreator-HLS/1.0" } });
           if (!r2.ok) pPl = "HTTP " + r2.status;
           else {
             const t2 = await r2.text();
             pPl = (t2.match(/\.ts\b/g) || []).length + " chunk(s)";
-            if (t2.includes(name)) { seen = true; seenVia = "direct playlist"; break; }
+            if (t2.includes(name)) {
+              seen = true; seenVia = "direct item server playlist";
+              if (LIVE_DIRECT) LIVE_URL = liveDirectUrl; // announce the host that actually served it
+              break;
+            }
           }
         } catch (e) { pPl = "err " + e.message; }
-        if (round % 5 === 1 && liveDirectBase) { // chunk probe every ~15s (Range may be ignored)
+        if (round % 5 === 1 && liveDirectBase) { // chunk probe every ~15s (Range may be ignored) — diagnostic only
           try {
-            const r3 = await fetch(liveDirectBase + "/" + name, { headers: { Range: "bytes=0-0" } });
+            const r3 = await fetch(liveDirectBase + "/" + name, { headers: { "User-Agent": "CanalCreator-HLS/1.0", Range: "bytes=0-0" } });
             pChunk = "HTTP " + r3.status;
-            if (r3.ok || r3.status === 206) { seen = true; seenVia = "direct chunk file"; break; }
           } catch (e) { pChunk = "err " + e.message; }
         }
       }
@@ -532,7 +533,7 @@ async function announceLiveReady() {
 async function publishLivePlaylist(final) {
   await putLiveRetry(LIVE_PREFIX + "/index.m3u8", buildLivePlaylist(final), "application/vnd.apple.mpegurl");
   if (!final && liveEntries.length) {
-    if (LIVE_ARCHIVE) void discoverLiveDirect(); // switch player URL to direct host ASAP
+    if (LIVE_ARCHIVE) void discoverLiveDirect(); // discover direct host early for probing
     noteLiveVisible(liveEntries[liveEntries.length - 1].name);
     if (liveEntries.length >= LIVE_BUFFER_CHUNKS) void announceLiveReady();
   }
