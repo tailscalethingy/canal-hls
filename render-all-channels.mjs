@@ -1051,7 +1051,7 @@ function isMain() {
 
 async function main() {
   const argv = process.argv.slice(2);
-  const VALUE_FLAGS = new Set(["--firebase", "--out", "--summary", "--hours", "--max-height", "--bitrate", "--segment-seconds", "--start-hour", "--lead-hours", "--only", "--font", "--renderer", "--start-at", "--live-base", "--live-archive", "--tile-hours"]);
+  const VALUE_FLAGS = new Set(["--firebase", "--out", "--summary", "--hours", "--max-height", "--bitrate", "--segment-seconds", "--start-hour", "--lead-hours", "--only", "--font", "--renderer", "--start-at", "--live-base", "--live-archive", "--live-persistent", "--tile-hours"]);
   const opt = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : dflt; };
   const flag = (n) => argv.includes(n);
   const firebase = String(opt("--firebase", process.env.FIREBASE_DB_URL || "")).replace(/\/+$/, "");
@@ -1066,6 +1066,10 @@ async function main() {
   const listOnly = flag("--list-only");
   const liveBase = String(opt("--live-base", process.env.HLS_WORKER_URL || "")).replace(/\/+$/, "");
   const liveArchive = String(opt("--live-archive", process.env.HLS_LIVE_ARCHIVE || "")).trim();
+  // Persistent IA item per channel ("<slug>-live", same URL forever) instead
+  // of a new quarantined item per window. Opt-in via env HLS_LIVE_PERSISTENT=1
+  // (repo variable) so partially-updated file sets keep matching behaviour.
+  const livePersistent = liveArchive && ["1", "true", "yes"].includes(String(opt("--live-persistent", process.env.HLS_LIVE_PERSISTENT || "")).trim().toLowerCase());
   const renderer = path.resolve(opt("--renderer", path.join(path.dirname(fileURLToPath(import.meta.url)), "render-channel-hls.mjs")));
   if (!listOnly && !fs.existsSync(renderer)) {
     console.error("render-all-channels: renderer not found at " + renderer + " — render-channel-hls.mjs must sit in the repo root next to render-all-channels.mjs with exactly that name (prep/list-only passes without it, which is why every Stream leg then fails immediately)");
@@ -1091,7 +1095,7 @@ async function main() {
   const streamStamp = stamp + "-" + String(Math.floor(startAt / 1000) % 100000);
   const liveUrlFor = (slug) => liveBase
     ? liveBase + "/hls/" + slug + "/" + streamStamp + "/index.m3u8"
-    : liveArchive ? "https://archive.org/download/" + slug + "-" + streamStamp + "/index.m3u8" : null;
+    : liveArchive ? "https://archive.org/download/" + (livePersistent ? slug + "-live" : slug + "-" + streamStamp) + "/index.m3u8" : null;
   const expiresAt = startAt + durationSec * 1000;
   console.log("window: " + new Date(startAt).toISOString() + " → " + new Date(expiresAt).toISOString() + " (" + durationSec + "s) stamp " + stamp);
 
@@ -1182,7 +1186,7 @@ async function main() {
     const font = opt("--font", null);
     if (font) rArgs.push("--font", font);
     if (liveBase) rArgs.push("--live-upload", liveBase, "--channel", slug, "--window-stamp", streamStamp, "--firebase", firebase, "--channel-id", id);
-    else if (liveArchive) rArgs.push("--live-archive", "1", "--channel", slug, "--window-stamp", streamStamp, "--firebase", firebase, "--channel-id", id);
+    else if (liveArchive) { rArgs.push("--live-archive", "1", "--channel", slug, "--window-stamp", streamStamp, "--firebase", firebase, "--channel-id", id); if (livePersistent) rArgs.push("--live-item", slug + "-live"); }
     if (flag("--dry-run")) rArgs.push("--dry-run");
     const r = spawnSync(process.execPath, rArgs, { stdio: "inherit", timeout: 5 * 3600 * 1000 });
     if (r.status === 0) {
