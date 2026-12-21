@@ -75,7 +75,7 @@ const LIVE_STAMP = opt("--window-stamp", new Date(startAt).toISOString().slice(0
 const LIVE_PREFIX = channelSlug + "/" + LIVE_STAMP;
 const LIVE_ID = channelSlug + "-" + LIVE_STAMP;
 const LIVE_URL = LIVE_ARCHIVE
-  ? "https://s3.us.archive.org/" + LIVE_ID + "/index.m3u8"
+  ? "https://archive.org/download/" + LIVE_ID + "/index.m3u8"
   : LIVE ? LIVE + "/hls/" + LIVE_PREFIX + "/index.m3u8" : null;
 const liveEntries = []; // {name, duration, discontinuity}
 let liveNextChunk = 0;
