@@ -1,1 +1,89 @@
+# Canal Creator — dynamic all-channel HLS renderer (GitHub Pages, no Cloudflare)
+#
+# Copy to `.github/workflows/render-all.yml` in a repo containing
+# render-channel-hls.mjs + render-all-channels.mjs. Unlike the single-channel
+# template, there is NO manifest.json: each run fetches every channel record
+# from Firebase, expands each channel's published manual schedule into a
+# render window, publishes <channelId>/<stamp>/index.m3u8 for all of them to
+# the gh-pages branch, and points each channel's `hls` record at its URL.
+# Setup walkthrough: src/tools/README.md ("Dynamic, every channel").
 
+name: Render all channels HLS (dynamic)
+
+on:
+  schedule:
+    # Daily 04:23 UTC. With --lead-hours 20 the window starts tomorrow 06:00 UTC.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Window length in hours (blank = WINDOW_HOURS variable, default 1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: render-all-hls
+  cancel-in-progress: false
+
+jobs:
+  render-all:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg + font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core > /dev/null
+
+      - name: Render every channel from live Firebase data
+        env:
+          FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+        run: |
+          if [ -z "$FIREBASE_DB_URL" ]; then
+            echo "::error::Set the FIREBASE_DB_URL repository variable (Settings > Secrets and variables > Actions > Variables)."
+            exit 1
+          fi
+          node render-all-channels.mjs \
+            --firebase "$FIREBASE_DB_URL" \
+            --out "$RUNNER_TEMP/publish" \
+            --summary "$RUNNER_TEMP/summary.json" \
+            --hours "${{ inputs.hours || vars.WINDOW_HOURS || '1' }}" \
+            --max-height "${{ vars.MAX_HEIGHT || '480' }}" \
+            --lead-hours 20 \
+            --only "${{ vars.CHANNELS_ONLY }}" \
+            --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+
+      - name: Publish all channel windows to gh-pages branch
+        uses: JamesIves/github-pages-deploy-action@v4
+        with:
+          folder: ${{ runner.temp }}/publish
+          branch: gh-pages
+          clean: true
+          single-commit: true
+
+      - name: Point each channel record at its new window
+        continue-on-error: true
+        env:
+          FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          summary = json.load(open(os.environ["RUNNER_TEMP"] + "/summary.json"))
+          db = os.environ["FIREBASE_DB_URL"].rstrip("/")
+          owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "").lower()
+          repo = os.environ.get("GITHUB_REPOSITORY", "/").split("/", 1)[-1]
+          for ch in summary.get("channels", []):
+              url = "https://" + owner + ".github.io/" + repo + "/" + ch["path"]
+              payload = json.dumps({"url": url, "startAt": ch["startAt"], "expiresAt": ch["expiresAt"]}).encode()
+              req = urllib.request.Request(db + "/channels/" + ch["channelId"] + "/hls.json", data=payload, method="PATCH", headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      print(ch["channelId"], "->", url, "HTTP", r.status)
+              except Exception as e:
+                  print(ch["channelId"], "PATCH failed:", e)
+          PY
