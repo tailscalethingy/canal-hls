@@ -312,16 +312,20 @@ async function putLive(key, body, type) {
     const secret = process.env.IA_SECRET_KEY || "";
     if (!access || !secret) throw new Error("IA_ACCESS_KEY/IA_SECRET_KEY not set");
     const file = String(key).split("/").pop();
-    const res = await fetch("https://archive.org/upload/" + LIVE_ID + "/" + file, {
+    // IA S3-like API: PUT straight to s3.us.archive.org/<item>/<file> with
+    // "Authorization: LOW <access>:<secret>". (archive.org/upload/... 307s
+    // to a storage node and fetch strips Authorization on redirect.)
+    const res = await fetch("https://s3.us.archive.org/" + LIVE_ID + "/" + file, {
       method: "PUT",
       headers: {
-        "Authorization": "Basic " + Buffer.from(access + ":" + secret).toString("base64"),
+        "Authorization": "LOW " + access + ":" + secret,
         "Content-Type": type,
         "x-archive-auto-make-bucket": "1",
+        "x-archive-queue-derive": "0",
       },
       body,
     });
-    if (!res.ok) throw new Error("PUT archive.org/upload/" + LIVE_ID + "/" + file + " HTTP " + res.status + " " + (await res.text().catch(() => "")).slice(0, 200));
+    if (!res.ok) throw new Error("PUT s3.us.archive.org/" + LIVE_ID + "/" + file + " HTTP " + res.status + " " + (await res.text().catch(() => "")).slice(0, 200));
     return res;
   }
   const res = await fetch(LIVE + "/hls/" + key, { method: "PUT", headers: liveHeaders(type), body });
