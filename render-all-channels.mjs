@@ -281,7 +281,7 @@ async function main() {
   const streamStamp = stamp + "-" + String(Math.floor(startAt / 1000) % 100000);
   const liveUrlFor = (slug) => liveBase
     ? liveBase + "/hls/" + slug + "/" + streamStamp + "/index.m3u8"
-    : liveArchive ? "https://s3.us.archive.org/" + slug + "-" + streamStamp + "/index.m3u8" : null;
+    : liveArchive ? "https://archive.org/download/" + slug + "-" + streamStamp + "/index.m3u8" : null;
   const expiresAt = startAt + durationSec * 1000;
   console.log("window: " + new Date(startAt).toISOString() + " → " + new Date(expiresAt).toISOString() + " (" + durationSec + "s) stamp " + stamp);
 
