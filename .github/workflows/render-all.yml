@@ -60,7 +60,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: render-all-hls
+  group: render-all-hls-${{ vars.CHANNELS_ONLY }}
   cancel-in-progress: false
 
 jobs:
