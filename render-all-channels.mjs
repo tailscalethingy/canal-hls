@@ -1021,6 +1021,10 @@ async function main() {
   const liveBase = String(opt("--live-base", process.env.HLS_WORKER_URL || "")).replace(/\/+$/, "");
   const liveArchive = String(opt("--live-archive", process.env.HLS_LIVE_ARCHIVE || "")).trim();
   const renderer = path.resolve(opt("--renderer", path.join(path.dirname(fileURLToPath(import.meta.url)), "render-channel-hls.mjs")));
+  if (!listOnly && !fs.existsSync(renderer)) {
+    console.error("render-all-channels: renderer not found at " + renderer + " — render-channel-hls.mjs must sit in the repo root next to render-all-channels.mjs with exactly that name (prep/list-only passes without it, which is why every Stream leg then fails immediately)");
+    process.exit(1);
+  }
 
   const now = Date.now();
   let startAt;
@@ -1130,7 +1134,7 @@ async function main() {
       summary.channels.push({ channelId: id, slug, path: slug + "/" + stamp + "/index.m3u8", liveUrl, startAt, expiresAt, notes });
     } else {
       failed++;
-      console.error(id + ": renderer failed (exit " + r.status + ") — continuing with other channels");
+      console.error(id + ": renderer failed (exit " + r.status + (r.error ? ", error: " + r.error.message : "") + (r.signal ? ", signal: " + r.signal : "") + ") — continuing with other channels");
     }
   }
   try { fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2)); } catch (e) {}
