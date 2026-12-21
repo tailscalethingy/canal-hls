@@ -1,0 +1,203 @@
+# Canal Creator — realtime all-channel HLS streaming (Internet Archive)
+#
+# Copy to `.github/workflows/render-all.yml` in a repo containing the current
+# render-channel-hls.mjs + render-all-channels.mjs (with --live-archive /
+# --live-base support). This replaces the GitHub Pages templates: there is no
+# gh-pages branch and no artifact merge of video.
+#
+# How it works:
+#   prep    — fetch Firebase once, compute the shared window, list channels.
+#   render  — parallel matrix, one runner per channel. Each leg immediately
+#             PATCHes its channel record to the live playlist URL, then
+#             streams encoded HLS chunks to the Internet Archive as they are
+#             produced (chunk, then updated EVENT playlist, repeatedly).
+#             Viewers can join while later chunks are still encoding.
+#   point   — merges the small summary fragments and PATCHes every channel
+#             again (idempotent) while printing each live URL.
+#
+# Required setup (one-off, $0, no payment method):
+#   1. Create a free Internet Archive account and get its S3 access/secret
+#      keys (archive.org/account/s3.php).
+#   2. GitHub repo secrets IA_ACCESS_KEY and IA_SECRET_KEY = those keys.
+#   3. GitHub repo variable FIREBASE_DB_URL = https://<db>.firebasedatabase.app
+# Optional variables: WINDOW_HOURS, MAX_HEIGHT, CHANNELS_ONLY.
+# Note a render leg still only streams while its job runs (GitHub job limit
+# ~5.5h); scheduled daily runs start ~20h before the window so chunks are
+# encoded well ahead of playback time.
+
+name: Render all channels HLS (live, parallel)
+
+on:
+  schedule:
+    # Daily 04:23 UTC. With --lead-hours 20 the window starts tomorrow 06:00 UTC.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Window length in hours (blank = WINDOW_HOURS variable, default 1)"
+        required: false
+        default: ""
+      start_at:
+        description: "Test only: ISO UTC window start, e.g. 2026-12-21T12:30:00Z (blank = tomorrow 06:00 UTC)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-all-hls
+  cancel-in-progress: false
+
+jobs:
+  prep:
+    name: List renderable channels
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      channels: ${{ steps.list.outputs.channels }}
+      startAt: ${{ steps.list.outputs.startAt }}
+      stamp: ${{ steps.list.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch channels and compute the shared window
+        id: list
+        env:
+          FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+        run: |
+          if [ -z "$FIREBASE_DB_URL" ]; then
+            echo "::error::Set the FIREBASE_DB_URL repository variable (Settings > Secrets and variables > Actions > Variables)."
+            exit 1
+          fi
+          node render-all-channels.mjs \
+            --list-only \
+            --firebase "$FIREBASE_DB_URL" \
+            --summary "$RUNNER_TEMP/prep-summary.json" \
+            --hours "${{ inputs.hours || vars.WINDOW_HOURS || '1' }}" \
+            --max-height "${{ vars.MAX_HEIGHT || '480' }}" \
+            --lead-hours 20 \
+            --start-at "${{ inputs.start_at }}" \
+            --only "${{ vars.CHANNELS_ONLY }}"
+          python3 - <<'PY'
+          import datetime, json, os
+          summary = json.load(open(os.environ["RUNNER_TEMP"] + "/prep-summary.json"))
+          channels = [
+              {"id": str(c["channelId"]), "slug": str(c.get("slug") or c["channelId"]), "n": i}
+              for i, c in enumerate(summary.get("channels", []))
+          ]
+          start_iso = datetime.datetime.fromtimestamp(
+              summary["startAt"] / 1000, tz=datetime.timezone.utc
+          ).strftime("%Y-%m-%dT%H:%M:%SZ")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("channels<<CC_CHANNELS_EOF\n")
+              f.write(json.dumps(channels, separators=(",", ":")) + "\n")
+              f.write("CC_CHANNELS_EOF\n")
+              f.write("startAt=" + start_iso + "\n")
+              f.write("stamp=" + str(summary["stamp"]) + "\n")
+          print("renderable channels:", channels)
+          print("window start:", start_iso, "stamp:", summary["stamp"])
+          PY
+
+  render:
+    name: Stream ${{ matrix.slug }}
+    needs: prep
+    if: ${{ needs.prep.outputs.channels != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJSON(needs.prep.outputs.channels) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg + font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core > /dev/null
+
+      - name: Stream this channel to the Internet Archive
+        env:
+          FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+          IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
+          IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
+        run: |
+          if [ -z "$IA_ACCESS_KEY" ] || [ -z "$IA_SECRET_KEY" ]; then
+            echo "::error::Set the IA_ACCESS_KEY and IA_SECRET_KEY repository secrets (archive.org/account/s3.php)."
+            exit 1
+          fi
+          node render-all-channels.mjs \
+            --firebase "$FIREBASE_DB_URL" \
+            --live-archive 1 \
+            --only "${{ matrix.id }}" \
+            --start-at "${{ needs.prep.outputs.startAt }}" \
+            --out "$RUNNER_TEMP/publish" \
+            --summary "$RUNNER_TEMP/summary-fragment.json" \
+            --hours "${{ inputs.hours || vars.WINDOW_HOURS || '1' }}" \
+            --max-height "${{ vars.MAX_HEIGHT || '480' }}" \
+            --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+
+      - name: Upload summary fragment
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-${{ matrix.n }}-${{ matrix.slug }}
+          path: ${{ runner.temp }}/summary-fragment.json
+          if-no-files-found: warn
+          retention-days: 1
+
+  point:
+    name: Point channel records at live playlists
+    needs: [prep, render]
+    if: ${{ !cancelled() && needs.prep.result == 'success' && needs.prep.outputs.channels != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download summary fragments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stream-*
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Point each channel record at its live playlist
+        continue-on-error: true
+        env:
+          FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+          CC_STAMP: ${{ needs.prep.outputs.stamp }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+
+          run = Path(os.environ["RUNNER_TEMP"])
+          db = os.environ["FIREBASE_DB_URL"].rstrip("/")
+          stamp = os.environ.get("CC_STAMP", "")
+          channels = {}
+          for frag_path in sorted((run / "artifacts").rglob("summary-fragment.json")):
+              frag = json.loads(frag_path.read_text(encoding="utf-8"))
+              for ch in frag.get("channels", []):
+                  cid = str(ch.get("channelId") or "")
+                  if cid:
+                      channels[cid] = ch
+          if not channels:
+              print("::error::No summary fragments were found.")
+              raise SystemExit(1)
+          for cid in sorted(channels):
+              ch = channels[cid]
+              url = ch.get("liveUrl")
+              if not url:
+                  suffix = str(int(ch.get("startAt") or 0) // 1000 % 100000)
+                  url = "https://archive.org/download/" + str(ch.get("slug") or cid) + "-" + stamp + "-" + suffix + "/index.m3u8"
+              payload = json.dumps({"url": url, "startAt": ch["startAt"], "expiresAt": ch["expiresAt"]}).encode()
+              req = urllib.request.Request(
+                  db + "/channels/" + cid + "/hls.json",
+                  data=payload, method="PATCH",
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      print(cid, "->", url, "HTTP", r.status)
+              except Exception as e:
+                  print(cid, "PATCH failed:", e)
+          PY
