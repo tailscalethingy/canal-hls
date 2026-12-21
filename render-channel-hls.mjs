@@ -29,7 +29,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const args = process.argv.slice(2);
-const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id"]);
+const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id", "--live-buffer-chunks"]);
 let manifestPath = null;
 for (let i = 0; i < args.length; i++) {
   if (VALUE_FLAGS.has(args[i])) { i++; continue; }
@@ -47,6 +47,12 @@ const LIVE = String(opt("--live-upload", "") || "").replace(/\/+$/, "");
 const LIVE_ARCHIVE = flag("--live-archive");
 const ANNOUNCE_FIREBASE = String(opt("--firebase", "") || "").replace(/\/+$/, "");
 const ANNOUNCE_CHANNEL = String(opt("--channel-id", "") || "");
+// Announce "ready" only once this many chunks are actually being served
+// (default 30 = ~3min at 6s segments): IA serving advances in bursty sync
+// batches minutes apart, so a player joining at the first chunk drains its
+// buffer in one segment and freezes at the edge. Joining with ~3min of
+// already-served buffer keeps playback progressing between sync batches.
+const LIVE_BUFFER_CHUNKS = Math.max(1, parseInt(opt("--live-buffer-chunks", process.env.HLS_LIVE_BUFFER_CHUNKS || "30"), 10) || 30);
 
 function fail(msg) { console.error("render-channel-hls: " + msg); process.exit(1); }
 function warn(msg) { console.warn("warning: " + msg); }
@@ -83,7 +89,8 @@ const liveEntries = []; // {name, duration, discontinuity}
 let liveNextChunk = 0;
 let liveVerifyWant = "", liveVerifyBusy = false;
 let liveAnnounced = false;
-let liveDirectUrl = null, liveDirectTriedAt = 0; // IA item server playlist (fresher than the download CDN)
+let liveDirectUrl = null, liveDirectBase = null, liveDirectTriedAt = 0; // IA item server playlist (fresher than the download CDN)
+let liveMetaFiles = []; // filenames from the last IA metadata fetch (another visibility signal)
 
 function parseAtSec(at, prevEnd) {
   if (at == null || at === "") return prevEnd;
@@ -400,14 +407,19 @@ async function discoverLiveDirect() {
   // download.php reads from that same server — so direct visibility is a good
   // "players can fetch it now" signal. Used only as an announce probe; the
   // announced/streamed URLs stay archive.org/download with relative segments.
-  if (!LIVE_ARCHIVE || liveDirectUrl || Date.now() - liveDirectTriedAt < 15000) return;
+  // Also refreshes liveMetaFiles (metadata API file list) as an extra signal.
+  const throttleMs = liveDirectUrl ? 60000 : 15000;
+  if (!LIVE_ARCHIVE || Date.now() - liveDirectTriedAt < throttleMs) return;
   liveDirectTriedAt = Date.now();
   try {
     const r = await fetch("https://archive.org/metadata/" + encodeURIComponent(LIVE_ID), { cache: "no-store" });
     if (!r.ok) return;
     const md = await r.json();
-    if (md && md.d1 && md.dir) {
-      liveDirectUrl = "https://" + md.d1 + md.dir + "/index.m3u8";
+    if (!md) return;
+    if (Array.isArray(md.files)) liveMetaFiles = md.files.map((f) => f && f.name).filter(Boolean);
+    if (md.d1 && md.dir && !liveDirectUrl) {
+      liveDirectBase = "https://" + md.d1 + md.dir;
+      liveDirectUrl = liveDirectBase + "/index.m3u8";
       console.log("  live announce: direct item server " + liveDirectUrl);
     }
   } catch (e) { /* retry next round */ }
@@ -421,26 +433,47 @@ async function announceLiveReady() {
   liveAnnounced = true;
   const name = liveEntries.length ? liveEntries[liveEntries.length - 1].name : "";
   const t0 = Date.now();
-  let seen = false, seenVia = "", lastProgress = 0;
+  let seen = false, seenVia = "", lastProgress = 0, round = 0;
+  let pDl = "?", pPl = "?", pChunk = "?", pMeta = "?";
   console.log("live announce: polling player URL until first chunk is served" + (name ? " (" + name + ")" : ""));
   while (Date.now() - t0 < 600000) {
+    round++;
     try {
       const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store" });
-      if (r.ok && (!name || (await r.text()).includes(name))) { seen = true; seenVia = "player URL"; break; }
-    } catch (e) { /* keep polling */ }
+      if (!r.ok) pDl = "HTTP " + r.status;
+      else {
+        const t = await r.text();
+        pDl = (t.match(/\.ts\b/g) || []).length + " chunk(s)";
+        if (!name || t.includes(name)) { seen = true; seenVia = "player URL"; break; }
+      }
+    } catch (e) { pDl = "err " + e.message; }
     if (LIVE_ARCHIVE && name) {
       await discoverLiveDirect();
+      pMeta = liveMetaFiles.includes(name) ? "has " + name : liveMetaFiles.length + " file(s), no " + name;
+      if (liveMetaFiles.includes(name)) { seen = true; seenVia = "metadata file list"; break; }
       if (liveDirectUrl) {
         try {
           const r2 = await fetch(liveDirectUrl + "?cb=" + Date.now(), { cache: "no-store" });
-          if (r2.ok && (await r2.text()).includes(name)) { seen = true; seenVia = "direct item server"; break; }
-        } catch (e) { /* keep polling */ }
+          if (!r2.ok) pPl = "HTTP " + r2.status;
+          else {
+            const t2 = await r2.text();
+            pPl = (t2.match(/\.ts\b/g) || []).length + " chunk(s)";
+            if (t2.includes(name)) { seen = true; seenVia = "direct playlist"; break; }
+          }
+        } catch (e) { pPl = "err " + e.message; }
+        if (round % 5 === 1 && liveDirectBase) { // chunk probe every ~15s (Range may be ignored)
+          try {
+            const r3 = await fetch(liveDirectBase + "/" + name, { headers: { Range: "bytes=0-0" } });
+            pChunk = "HTTP " + r3.status;
+            if (r3.ok || r3.status === 206) { seen = true; seenVia = "direct chunk file"; break; }
+          } catch (e) { pChunk = "err " + e.message; }
+        }
       }
     }
     const elapsed = Date.now() - t0;
     if (elapsed - lastProgress >= 60000) {
       lastProgress = elapsed;
-      console.log("  live announce: still waiting for players to see " + (name || "(playlist)") + " at the player URL (" + Math.round(elapsed / 1000) + "s)");
+      console.log("  live announce: still waiting for " + (name || "(playlist)") + " (" + Math.round(elapsed / 1000) + "s) [player URL: " + pDl + "; direct playlist: " + pPl + "; direct chunk: " + pChunk + "; metadata: " + pMeta + "]");
     }
     await new Promise((res) => setTimeout(res, 3000));
   }
@@ -461,12 +494,12 @@ async function publishLivePlaylist(final) {
   await putLiveRetry(LIVE_PREFIX + "/index.m3u8", buildLivePlaylist(final), "application/vnd.apple.mpegurl");
   if (!final && liveEntries.length) {
     noteLiveVisible(liveEntries[liveEntries.length - 1].name);
-    void announceLiveReady();
+    if (liveEntries.length >= LIVE_BUFFER_CHUNKS) void announceLiveReady();
   }
 }
 function logAnnounceArmed() {
   if (ANNOUNCE_FIREBASE && ANNOUNCE_CHANNEL) {
-    console.log("live announce armed: will PATCH Firebase once players can fetch the first chunk (watch for the 'live ready in players:' line)");
+    console.log("live announce armed: will PATCH Firebase once ~" + LIVE_BUFFER_CHUNKS + " chunks are verifiably being served (watch for the 'live ready in players:' line, then open VLC/watch)");
   } else {
     console.log("live announce NOT armed (renderer was not given --firebase/--channel-id): no 'live ready' line will print from this leg — your repo-root render-all-channels.mjs is an older version; replace it with the latest attached one (the workflow point job still PATCHes Firebase when the leg finishes)");
   }
