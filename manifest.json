@@ -1,0 +1,58 @@
+{
+  "title": "My Channel — evening window",
+  "startAt": "2026-12-21T18:00:00Z",
+  "width": 1280,
+  "height": 720,
+  "fps": 25,
+  "mismatch": "fit",
+  "videoBitrate": "2500k",
+  "audioBitrate": "128k",
+  "preset": "veryfast",
+  "segmentSeconds": 6,
+  "timezone": "Europe/London",
+  "ticker": {
+    "text": "Coming up next on My Channel  •  Back at 18:30 after the break  •  Thanks for watching",
+    "speedPxPerSec": 170,
+    "fontSize": 26,
+    "color": "white",
+    "position": "bottom"
+  },
+  "clock": {
+    "enabled": true,
+    "timezone": "Europe/London",
+    "format": "HH:MM",
+    "xPct": 2,
+    "yPct": 4,
+    "fontSize": 30,
+    "color": "white"
+  },
+  "segments": [
+    {
+      "at": 0,
+      "duration": 300,
+      "src": "https://example.com/your-owned-file.mp4",
+      "srcStart": 0,
+      "title": "Programme One",
+      "bugs": [
+        { "src": "https://example.com/bug.png", "x": 88, "y": 5, "w": 9, "opacity": 90, "from": 0, "to": null },
+        { "src": "https://example.com/next-card.png", "x": 70, "y": 68, "w": 26, "opacity": 100, "from": 270, "to": 300 }
+      ]
+    },
+    {
+      "at": 300,
+      "duration": 60,
+      "color": "#101418",
+      "title": "Off air / ident",
+      "bugs": []
+    },
+    {
+      "duration": 1800,
+      "src": "https://example.com/another-owned-file.mp4",
+      "srcStart": 120,
+      "title": "Programme Two (starts where the previous ended)",
+      "bugs": [
+        { "src": "https://example.com/bug.png", "x": 88, "y": 5, "w": 9, "opacity": 90, "from": 0, "to": null }
+      ]
+    }
+  ]
+}
