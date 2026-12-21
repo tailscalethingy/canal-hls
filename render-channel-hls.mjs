@@ -29,7 +29,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const args = process.argv.slice(2);
-const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id", "--live-buffer-chunks", "--live-direct-url", "--live-item"]);
+const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id", "--live-buffer-chunks", "--live-direct-url", "--live-item", "--live-sliding-chunks"]);
 let manifestPath = null;
 for (let i = 0; i < args.length; i++) {
   if (VALUE_FLAGS.has(args[i])) { i++; continue; }
@@ -53,6 +53,13 @@ const ANNOUNCE_CHANNEL = String(opt("--channel-id", "") || "");
 // buffer in one segment and freezes at the edge. Joining with ~2min of
 // already-served buffer keeps playback progressing between sync batches.
 const LIVE_BUFFER_CHUNKS = Math.max(1, parseInt(opt("--live-buffer-chunks", process.env.HLS_LIVE_BUFFER_CHUNKS || "20"), 10) || 20);
+// Optional sliding-window live playlist (Tunarr/ErsatzTV style): publish only
+// the last N chunks with an advancing MEDIA-SEQUENCE so players reopening the
+// stream join at the live edge instead of replaying from segment 0. Default 0
+// = full EVENT list (correct for scheduled windows + watch-page seeking).
+// Must exceed worst IA sync-batch gaps (~10min observed -> >=200 at 6s) or
+// players behind the edge lose segments.
+const LIVE_SLIDING = Math.max(0, parseInt(opt("--live-sliding-chunks", process.env.HLS_LIVE_SLIDING_CHUNKS || "0"), 10) || 0);
 
 function fail(msg) { console.error("render-channel-hls: " + msg); process.exit(1); }
 function warn(msg) { console.warn("warning: " + msg); }
@@ -433,10 +440,11 @@ async function putLiveRetry(key, body, type, tries = 12) {
 }
 function buildLivePlaylist(final) {
   const target = Math.max(1, Math.ceil(Math.max(SEG_SEC, ...liveEntries.map((e) => e.duration || 0))));
-  const lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:" + target, "#EXT-X-MEDIA-SEQUENCE:0"];
+  const startIdx = (!final && LIVE_SLIDING > 0) ? Math.max(0, liveEntries.length - LIVE_SLIDING) : 0;
+  const lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:" + target, "#EXT-X-MEDIA-SEQUENCE:" + startIdx];
   if (!final) lines.push("#EXT-X-PLAYLIST-TYPE:EVENT");
-  let cum = 0;
-  for (const e of liveEntries) {
+  let cum = liveEntries.slice(0, startIdx).reduce((a, e) => a + (e.duration || SEG_SEC), 0);
+  for (const e of liveEntries.slice(startIdx)) {
     if (e.discontinuity) lines.push("#EXT-X-DISCONTINUITY");
     lines.push("#EXT-X-PROGRAM-DATE-TIME:" + new Date(startAt + cum * 1000).toISOString());
     cum += e.duration || SEG_SEC;
