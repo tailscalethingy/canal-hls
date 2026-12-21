@@ -31,6 +31,13 @@
 # minute in (first chunk visible), hours before it airs, and the watch page
 # switches over automatically at the boundary. An 8h window must encode
 # within the 330-minute leg timeout (needs >~1.5x realtime; observed ~2.3x).
+# Persistent IA items (recommended): after replacing ALL THREE files
+# (render-channel-hls.mjs, render-all-channels.mjs, this workflow), set the
+# repo variable HLS_LIVE_PERSISTENT=1. Each channel then reuses one
+# established IA item "<slug>-live" (same player URL forever, chunk names
+# prefixed per window) instead of a brand-new item per window — new items
+# sit in IA quarantine ("item no longer available" details page,
+# servers_unavailable) for hours, which is most of the live-test pain.
 
 name: Render all channels HLS (live, parallel)
 
@@ -83,6 +90,7 @@ jobs:
             --summary "$RUNNER_TEMP/prep-summary.json" \
             --hours "${{ inputs.hours || vars.WINDOW_HOURS || '1' }}" \
             --max-height "${{ vars.MAX_HEIGHT || '480' }}" \
+            --segment-seconds "${{ vars.SEGMENT_SECONDS || '6' }}" \
             --lead-hours "${{ vars.WINDOW_LEAD_HOURS || '20' }}" \
             --tile-hours "${{ vars.TILE_HOURS || '0' }}" \
             --start-at "${{ inputs.start_at }}" \
@@ -129,6 +137,7 @@ jobs:
       - name: Stream this channel to the Internet Archive
         env:
           FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+          HLS_LIVE_PERSISTENT: ${{ vars.HLS_LIVE_PERSISTENT }}
           IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
           IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
         run: |
@@ -145,6 +154,7 @@ jobs:
             --summary "$RUNNER_TEMP/summary-fragment.json" \
             --hours "${{ inputs.hours || vars.WINDOW_HOURS || '1' }}" \
             --max-height "${{ vars.MAX_HEIGHT || '480' }}" \
+            --segment-seconds "${{ vars.SEGMENT_SECONDS || '6' }}" \
             --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
 
       - name: Upload summary fragment
@@ -172,6 +182,7 @@ jobs:
         continue-on-error: true
         env:
           FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+          HLS_LIVE_PERSISTENT: ${{ vars.HLS_LIVE_PERSISTENT }}
           CC_STAMP: ${{ needs.prep.outputs.stamp }}
         run: |
           python3 - <<'PY'
@@ -195,8 +206,11 @@ jobs:
               ch = channels[cid]
               url = ch.get("liveUrl")
               if not url:
-                  suffix = str(int(ch.get("startAt") or 0) // 1000 % 100000)
-                  url = "https://archive.org/download/" + str(ch.get("slug") or cid) + "-" + stamp + "-" + suffix + "/index.m3u8"
+                  if os.environ.get("HLS_LIVE_PERSISTENT", "").strip().lower() in ("1", "true", "yes"):
+                      url = "https://archive.org/download/" + str(ch.get("slug") or cid) + "-live/index.m3u8"
+                  else:
+                      suffix = str(int(ch.get("startAt") or 0) // 1000 % 100000)
+                      url = "https://archive.org/download/" + str(ch.get("slug") or cid) + "-" + stamp + "-" + suffix + "/index.m3u8"
               payload = json.dumps({"url": url, "startAt": ch["startAt"], "expiresAt": ch["expiresAt"]}).encode()
               req = urllib.request.Request(
                   db + "/channels/" + cid + "/hls.json",
