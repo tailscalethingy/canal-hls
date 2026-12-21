@@ -402,21 +402,29 @@ async function announceLiveReady() {
   liveAnnounced = true;
   const name = liveEntries.length ? liveEntries[liveEntries.length - 1].name : "";
   const t0 = Date.now();
+  let seen = false, lastProgress = 0;
+  console.log("live announce: polling player URL until first chunk is served" + (name ? " (" + name + ")" : ""));
   while (Date.now() - t0 < 600000) {
     try {
       const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store" });
-      if (r.ok && (!name || (await r.text()).includes(name))) break;
+      if (r.ok && (!name || (await r.text()).includes(name))) { seen = true; break; }
     } catch (e) { /* keep polling */ }
+    const elapsed = Date.now() - t0;
+    if (elapsed - lastProgress >= 60000) {
+      lastProgress = elapsed;
+      console.log("  live announce: still waiting for players to see " + (name || "(playlist)") + " at the player URL (" + Math.round(elapsed / 1000) + "s)");
+    }
     await new Promise((res) => setTimeout(res, 3000));
   }
   const waited = Math.round((Date.now() - t0) / 1000);
+  if (!seen) console.log("  WARNING: first chunk " + (name || "") + " still not visible at the player URL after " + waited + "s — announcing anyway (IA serving lag; the workflow point job re-PATCHes at the end)");
   try {
     const pr = await fetch(ANNOUNCE_FIREBASE + "/channels/" + encodeURIComponent(ANNOUNCE_CHANNEL) + "/hls.json", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: LIVE_URL, startAt, expiresAt }),
     });
-    console.log("live ready in players: " + LIVE_URL + " (Firebase hls HTTP " + pr.status + " after " + waited + "s)");
+    console.log((seen ? "live ready in players: " : "live announce (chunk not yet visible): ") + LIVE_URL + " (Firebase hls HTTP " + pr.status + " after " + waited + "s)");
   } catch (e) {
     console.log("live announce PATCH failed (" + e.message + ") — streaming anyway: " + LIVE_URL);
   }
@@ -428,6 +436,13 @@ async function publishLivePlaylist(final) {
     void announceLiveReady();
   }
 }
+function logAnnounceArmed() {
+  if (ANNOUNCE_FIREBASE && ANNOUNCE_CHANNEL) {
+    console.log("live announce armed: will PATCH Firebase once players can fetch the first chunk (watch for the 'live ready in players:' line)");
+  } else {
+    console.log("live announce NOT armed (renderer was not given --firebase/--channel-id): no 'live ready' line will print from this leg — your repo-root render-all-channels.mjs is an older version; replace it with the latest attached one (the workflow point job still PATCHes Firebase when the leg finishes)");
+  }
+}
 async function checkLiveBase() {
   if (LIVE_ARCHIVE) {
     if (DRY) return;
@@ -435,6 +450,7 @@ async function checkLiveBase() {
       fail("Set IA_ACCESS_KEY and IA_SECRET_KEY env vars (GitHub secrets) for --live-archive");
     }
     console.log("live archive: " + LIVE_URL);
+    logAnnounceArmed();
     return;
   }
   if (!LIVE || DRY) return;
@@ -443,6 +459,7 @@ async function checkLiveBase() {
   catch (e) { fail("cannot reach live upload base " + LIVE + " (" + e.message + ") — check --live-upload / HLS_WORKER_URL"); }
   if (!res.ok) fail("live upload base " + LIVE + " answered HTTP " + res.status);
   console.log("live upload: " + LIVE_URL);
+  logAnnounceArmed();
 }
 function parseProgPlaylist(file) {
   const out = [];
