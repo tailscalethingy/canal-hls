@@ -67,6 +67,8 @@ const channelSlug = String(CHANNEL).toLowerCase().replace(/[^a-z0-9-]+/g, "-").r
 const outDir = path.resolve(opt("--out", path.join("hls-out", channelSlug + "-" + stamp)));
 const workDir = path.join(outDir, "_work");
 const clockDir = path.join(workDir, "clock");
+const imageDir = path.join(workDir, "images");
+const BUG_LOCAL = new Map(); // remote bug URL -> downloaded local file
 
 function parseAtSec(at, prevEnd) {
   if (at == null || at === "") return prevEnd;
@@ -163,14 +165,39 @@ function ensureClockPng(label, fontSize, color) {
   return file;
 }
 
-function stillImageInputArgs(src, duration) {
+async function materializeRemoteImages() {
+  if (DRY) return;
+  const urls = new Set();
+  for (const s of segs) for (const b of s.bugs || []) {
+    if (b && b.src && /^https?:\/\//i.test(String(b.src))) urls.add(String(b.src));
+  }
+  let i = 0;
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const type = String(res.headers.get("content-type") || "").toLowerCase();
+      let ext = (String(url).split(/[?#]/)[0].match(/\.(png|jpe?g|gif|webp|bmp|avif)$/i) || [])[1] || "";
+      if (!ext) ext = type.includes("png") ? "png" : type.includes("jpeg") || type.includes("jpg") ? "jpg" : type.includes("gif") ? "gif" : type.includes("webp") ? "webp" : "png";
+      fs.mkdirSync(imageDir, { recursive: true });
+      const file = path.join(imageDir, "bug-" + i++ + "." + ext.toLowerCase());
+      fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+      BUG_LOCAL.set(url, file);
+      console.log("downloaded bug image: " + url + " -> " + path.basename(file));
+    } catch (e) {
+      warn("could not download bug image " + url + " (" + e.message + "); using remote URL");
+    }
+  }
+}
+
+function stillImageInputArgs(src, duration, framerate = FPS) {
   const clean = String(src).split(/[?#]/)[0].toLowerCase();
   // Animated image formats already carry multiple frames, so use generic
   // stream looping. Still images (including extensionless CDN URLs, which
   // FFmpeg otherwise probes as a one-frame png/jpeg demuxer that rejects
   // "-loop") must be forced through image2, whose loop option repeats them.
   if (/\.(gif|webp)$/.test(clean)) return ["-stream_loop", "-1", "-t", String(duration), "-i", String(src)];
-  return ["-f", "image2", "-loop", "1", "-framerate", String(FPS), "-t", String(duration), "-i", String(src)];
+  return ["-f", "image2", "-loop", "1", "-framerate", String(framerate), "-t", String(duration), "-i", String(src)];
 }
 
 function buildSegmentArgs(seg, intermediate) {
@@ -187,7 +214,7 @@ function buildSegmentArgs(seg, intermediate) {
     inputs.push("-f", "lavfi", "-i", "color=c=" + col + ":s=" + W + "x" + H + ":r=" + FPS + ":d=" + seg.duration); nInputs++;
   }
   const bugIdx = [];
-  (seg.bugs || []).forEach((b) => { if (b && b.src) { bugIdx.push(nInputs); inputs.push(...stillImageInputArgs(b.src, seg.duration)); nInputs++; } });
+  (seg.bugs || []).forEach((b) => { if (b && b.src) { bugIdx.push(nInputs); inputs.push(...stillImageInputArgs(BUG_LOCAL.get(String(b.src)) || b.src, seg.duration)); nInputs++; } });
   const clockMins = clockMinutesFor(seg);
   if (clockMins === null) warn("segment " + seg._index + ": clock skipped (too many minutes in one segment)");
   const clockIdx = [];
@@ -195,7 +222,7 @@ function buildSegmentArgs(seg, intermediate) {
     const fsPx = Math.max(10, Math.round(Number((manifest.clock || {}).fontSize) || H * 0.045));
     for (const m of clockMins) {
       const png = ensureClockPng(m.label, fsPx, (manifest.clock || {}).color);
-      if (png) { m._input = nInputs; clockIdx.push(m); inputs.push(...stillImageInputArgs(png, seg.duration)); nInputs++; }
+      if (png) { m._input = nInputs; clockIdx.push(m); inputs.push(...stillImageInputArgs(png, seg.duration, 1)); nInputs++; }
     }
   }
   let anullIdx = -1;
@@ -220,7 +247,9 @@ function buildSegmentArgs(seg, intermediate) {
   for (const m of clockIdx) {
     const ck = manifest.clock || {};
     const nxt = "v" + (++step);
-    chain.push("[" + cur + "][" + m._input + ":v]overlay=x='(main_w*" + (Number(ck.xPct) || 2) / 100 + ")':y='(main_h*" + (Number(ck.yPct) || 4) / 100 + ")':enable='between(t," + m.from.toFixed(2) + "," + m.to.toFixed(2) + ")'[" + nxt + "]");
+    const clabel = "clock" + m._input;
+    chain.push("[" + m._input + ":v]fps=" + FPS + ",format=rgba,settb=AVTB,setpts=PTS-STARTPTS[" + clabel + "]");
+    chain.push("[" + cur + "][" + clabel + "]overlay=x='(main_w*" + (Number(ck.xPct) || 2) / 100 + ")':y='(main_h*" + (Number(ck.yPct) || 4) / 100 + ")':enable='between(t," + m.from.toFixed(2) + "," + m.to.toFixed(2) + ")'[" + nxt + "]");
     cur = nxt;
   }
   if (manifest.ticker && FONT && String(manifest.ticker.text || "").trim()) {
@@ -291,6 +320,7 @@ async function uploadAll(out) {
 
   const intermediates = [];
   if (!DRY) { fs.mkdirSync(workDir, { recursive: true }); fs.mkdirSync(outDir, { recursive: true }); }
+  await materializeRemoteImages();
   for (const s of segs) {
     const inter = path.join(workDir, "seg-" + String(s._index).padStart(3, "0") + ".mp4");
     intermediates.push(inter);
