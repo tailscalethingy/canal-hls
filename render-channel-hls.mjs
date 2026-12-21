@@ -29,7 +29,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const args = process.argv.slice(2);
-const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id", "--live-buffer-chunks"]);
+const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id", "--live-buffer-chunks", "--live-direct-url"]);
 let manifestPath = null;
 for (let i = 0; i < args.length; i++) {
   if (VALUE_FLAGS.has(args[i])) { i++; continue; }
@@ -82,9 +82,18 @@ const BUG_LOCAL = new Map(); // remote bug URL -> downloaded local file
 const LIVE_STAMP = opt("--window-stamp", new Date(startAt).toISOString().slice(0, 10).replace(/-/g, "") + "-" + String(Math.floor(startAt / 1000) % 100000));
 const LIVE_PREFIX = channelSlug + "/" + LIVE_STAMP;
 const LIVE_ID = channelSlug + "-" + LIVE_STAMP;
-const LIVE_URL = LIVE_ARCHIVE
+// Player-facing playlist URL. For IA this starts as archive.org/download/...
+// and switches to the item's own server (discoverLiveDirect) once known:
+// download.php adds a redirect + CDN/cache layer on every playlist/segment
+// fetch, while the item server serves files as soon as IA's staging sync
+// lands them (observed lag drops from ~60s to sync-only). Disable with
+// --live-direct-url 0 / HLS_LIVE_DIRECT_URL=0. NOTE: the workflow point job
+// still PATCHes the archive.org/download URL from render-all's summary at
+// leg end, by which time the stream is finished — harmless.
+let LIVE_URL = LIVE_ARCHIVE
   ? "https://archive.org/download/" + LIVE_ID + "/index.m3u8"
   : LIVE ? LIVE + "/hls/" + LIVE_PREFIX + "/index.m3u8" : null;
+const LIVE_DIRECT = String(opt("--live-direct-url", process.env.HLS_LIVE_DIRECT_URL || "1")).toLowerCase() !== "0";
 const liveEntries = []; // {name, duration, discontinuity}
 let liveNextChunk = 0;
 let liveVerifyWant = "", liveVerifyBusy = false;
@@ -421,6 +430,10 @@ async function discoverLiveDirect() {
       liveDirectBase = "https://" + md.d1 + md.dir;
       liveDirectUrl = liveDirectBase + "/index.m3u8";
       console.log("  live announce: direct item server " + liveDirectUrl);
+      if (LIVE_DIRECT && LIVE_URL !== liveDirectUrl) {
+        LIVE_URL = liveDirectUrl;
+        console.log("  live announce: player URL switched to direct item server (skips download.php redirect/cache layer)");
+      }
     }
   } catch (e) { /* retry next round */ }
 }
@@ -493,6 +506,7 @@ async function announceLiveReady() {
 async function publishLivePlaylist(final) {
   await putLiveRetry(LIVE_PREFIX + "/index.m3u8", buildLivePlaylist(final), "application/vnd.apple.mpegurl");
   if (!final && liveEntries.length) {
+    if (LIVE_ARCHIVE) void discoverLiveDirect(); // switch player URL to direct host ASAP
     noteLiveVisible(liveEntries[liveEntries.length - 1].name);
     if (liveEntries.length >= LIVE_BUFFER_CHUNKS) void announceLiveReady();
   }
