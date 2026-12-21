@@ -802,7 +802,8 @@ export function buildChannelManifest(rec, opts) {
         const pool = fbList(preset.videoIds).map((id) => libById.get(Number(id))).filter((v) => v && v.type !== "folder");
         const ordered = seededShuffle(pool, hashSeedString("fillloop:" + String(a.id) + ":" + dayStr + ":tail"));
         let cur = lastEnd;
-        while (cur < tl.dayEndMs && ordered.length) {
+        let passes = 0;
+        while (cur < tl.dayEndMs && ordered.length && passes++ < 5000) {
           let progressed = false;
           for (const v of ordered) {
             const d = hmsToSeconds(v.durationString);
@@ -869,7 +870,13 @@ export function buildChannelManifest(rec, opts) {
     if (!aItems.length) continue;
     a.items = aItems;
     let dayStr = formatDateInZoneMs(startAt - 3 * 86400000, tz);
-    const guardMax = Math.ceil((windowEnd - (startAt - 3 * 86400000)) / 86400000) + 3;
+    // Day-expansion cost is linear in window length × auto schedules ×
+    // channels, all inside prep. Cap at 45 days: no leg can render more than
+    // ~a day of content inside the 330-min limit anyway, and an absurd
+    // WINDOW_HOURS must not hang prep for hours. Flagged in notes.
+    const guardMaxRaw = Math.ceil((windowEnd - (startAt - 3 * 86400000)) / 86400000) + 3;
+    const guardMax = Math.min(guardMaxRaw, 45);
+    if (guardMaxRaw > guardMax) notes.autoDaysTruncated = (notes.autoDaysTruncated || 0) + 1;
     for (let gi = 0; gi < guardMax; gi++) {
       const ds = zonedWallClockToUtcMs(dayStr + "T00:00", tz);
       if (ds == null || ds > windowEnd) break;
@@ -1038,8 +1045,22 @@ async function main() {
   const expiresAt = startAt + durationSec * 1000;
   console.log("window: " + new Date(startAt).toISOString() + " → " + new Date(expiresAt).toISOString() + " (" + durationSec + "s) stamp " + stamp);
 
+  const fetchTimeout = async (url, ms) => {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), ms);
+    try { return await fetch(url, { signal: c.signal }); } finally { clearTimeout(t); }
+  };
   const listUrl = firebase + (only.length === 1 ? "/channels/" + encodeURIComponent(only[0]) + ".json" : "/channels.json");
-  const res = await fetch(listUrl);
+  console.log("fetching channels from Firebase...");
+  let res = null;
+  for (let attempt = 1; attempt <= 2 && !res; attempt++) {
+    try { res = await fetchTimeout(listUrl, 30000); }
+    catch (e) {
+      console.error("fetch channels attempt " + attempt + " failed (" + e.message + ")");
+      if (attempt === 2) { console.error("render-all-channels: cannot reach Firebase at " + firebase + " — check FIREBASE_DB_URL"); process.exit(1); }
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+  }
   if (!res.ok) { console.error("render-all-channels: fetch channels failed HTTP " + res.status); process.exit(1); }
   let data = await res.json();
   let entries;
@@ -1049,7 +1070,7 @@ async function main() {
   console.log(entries.length + " channel record(s) fetched");
   if (liveBase && !listOnly) {
     try {
-      const hr = await fetch(liveBase + "/");
+      const hr = await fetchTimeout(liveBase + "/", 15000);
       if (!hr.ok) { console.error("render-all-channels: live base " + liveBase + " answered HTTP " + hr.status); process.exit(1); }
       console.log("live base OK: " + liveBase);
     } catch (e) {
@@ -1066,6 +1087,7 @@ async function main() {
     const id = String(rawId);
     if (!rec || typeof rec !== "object") { skipped++; continue; }
     if (publicOnly && (rec.isPrivate === true || rec.channelVisibility === "private")) { console.log(id + ": skipped (private)"); skipped++; continue; }
+    console.log(id + ": building manifest...");
     const { manifest, notes } = buildChannelManifest(rec, {
       startAt, durationSec,
       maxHeight: Number(opt("--max-height", "480")),
@@ -1079,6 +1101,7 @@ async function main() {
     }
     const slug = slugSafe(id);
     if (listOnly) {
+      console.log(id + ": renderable (" + manifest.segments.length + " segment(s), " + notes.burnableClips + " burnable" + (notes.autoDaysTruncated ? ", auto-expansion truncated at 45 days — window too large" : "") + ")");
       summary.channels.push({ channelId: id, slug, path: slug + "/" + stamp + "/index.m3u8", liveUrl: liveUrlFor(slug), startAt, expiresAt, notes });
       continue;
     }
