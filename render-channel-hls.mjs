@@ -29,7 +29,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const args = process.argv.slice(2);
-const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive"]);
+const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id"]);
 let manifestPath = null;
 for (let i = 0; i < args.length; i++) {
   if (VALUE_FLAGS.has(args[i])) { i++; continue; }
@@ -45,6 +45,8 @@ const TOKEN_ENV = opt("--token-env", "UPLOAD_TOKEN");
 const FONT_OPT = opt("--font", null);
 const LIVE = String(opt("--live-upload", "") || "").replace(/\/+$/, "");
 const LIVE_ARCHIVE = flag("--live-archive");
+const ANNOUNCE_FIREBASE = String(opt("--firebase", "") || "").replace(/\/+$/, "");
+const ANNOUNCE_CHANNEL = String(opt("--channel-id", "") || "");
 
 function fail(msg) { console.error("render-channel-hls: " + msg); process.exit(1); }
 function warn(msg) { console.warn("warning: " + msg); }
@@ -79,8 +81,8 @@ const LIVE_URL = LIVE_ARCHIVE
   : LIVE ? LIVE + "/hls/" + LIVE_PREFIX + "/index.m3u8" : null;
 const liveEntries = []; // {name, duration, discontinuity}
 let liveNextChunk = 0;
-let liveDirectBase = null; // IA only: https://<d1><dir> learned from metadata, used for absolute segment URLs
 let liveVerifyWant = "", liveVerifyBusy = false;
+let liveAnnounced = false;
 
 function parseAtSec(at, prevEnd) {
   if (at == null || at === "") return prevEnd;
@@ -355,24 +357,10 @@ function buildLivePlaylist(final) {
     lines.push("#EXT-X-PROGRAM-DATE-TIME:" + new Date(startAt + cum * 1000).toISOString());
     cum += e.duration || SEG_SEC;
     lines.push("#EXTINF:" + Number(e.duration || SEG_SEC).toFixed(3) + ",");
-    lines.push(liveDirectBase ? liveDirectBase + "/" + e.name : e.name);
+    lines.push(e.name);
   }
   if (final) lines.push("#EXT-X-ENDLIST");
   return lines.join("\n") + "\n";
-}
-async function discoverLiveDirect() {
-  if (!LIVE_ARCHIVE || liveDirectBase) return liveDirectBase;
-  try {
-    const r = await fetch("https://archive.org/metadata/" + LIVE_ID);
-    if (r.ok) {
-      const m = await r.json();
-      if (m && m.d1 && m.dir) {
-        liveDirectBase = "https://" + m.d1 + m.dir;
-        console.log("live direct host: " + liveDirectBase);
-      }
-    }
-  } catch (e) { /* metadata not ready yet; retry on next publish */ }
-  return liveDirectBase;
 }
 async function verifyLiveWorker() {
   if (liveVerifyBusy) return;
@@ -405,10 +393,40 @@ function noteLiveVisible(name) {
   liveVerifyWant = name;
   void verifyLiveWorker();
 }
+async function announceLiveReady() {
+  // Point Firebase (watch page + the logged URL for VLC) at the stream only
+  // once players can actually fetch a playlist containing a segment. Players
+  // that connect before the first chunk exists fail permanently instead of
+  // polling, so announcing early breaks live joining.
+  if (liveAnnounced || !ANNOUNCE_FIREBASE || !ANNOUNCE_CHANNEL || !LIVE_URL) return;
+  liveAnnounced = true;
+  const name = liveEntries.length ? liveEntries[liveEntries.length - 1].name : "";
+  const t0 = Date.now();
+  while (Date.now() - t0 < 600000) {
+    try {
+      const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store" });
+      if (r.ok && (!name || (await r.text()).includes(name))) break;
+    } catch (e) { /* keep polling */ }
+    await new Promise((res) => setTimeout(res, 3000));
+  }
+  const waited = Math.round((Date.now() - t0) / 1000);
+  try {
+    const pr = await fetch(ANNOUNCE_FIREBASE + "/channels/" + encodeURIComponent(ANNOUNCE_CHANNEL) + "/hls.json", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: LIVE_URL, startAt, expiresAt }),
+    });
+    console.log("live ready in players: " + LIVE_URL + " (Firebase hls HTTP " + pr.status + " after " + waited + "s)");
+  } catch (e) {
+    console.log("live announce PATCH failed (" + e.message + ") — streaming anyway: " + LIVE_URL);
+  }
+}
 async function publishLivePlaylist(final) {
-  if (LIVE_ARCHIVE && !liveDirectBase) await discoverLiveDirect();
   await putLiveRetry(LIVE_PREFIX + "/index.m3u8", buildLivePlaylist(final), "application/vnd.apple.mpegurl");
-  if (!final && liveEntries.length) noteLiveVisible(liveEntries[liveEntries.length - 1].name);
+  if (!final && liveEntries.length) {
+    noteLiveVisible(liveEntries[liveEntries.length - 1].name);
+    void announceLiveReady();
+  }
 }
 async function checkLiveBase() {
   if (LIVE_ARCHIVE) {
