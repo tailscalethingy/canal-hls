@@ -1,1149 +1,800 @@
-// render-all-channels.mjs — dynamic, every-channel HLS rendering.
+#!/usr/bin/env node
+// render-channel-hls.mjs — pre-render a Canal Creator schedule window into a
+// single burned-in HLS playlist. No 24/7 server: you (or a scheduled job) run
+// this in bursts, ahead of air time, and viewers just play the .m3u8.
 //
-// Fetches channel records live from Firebase RTDB (channels.json) and, for
-// each channel, expands its published schedule into a renderer manifest:
-// manual schedule slots (incl. folder playlists + split ranges) win in
-// chronological order, gaps fall back to the bumper asset (looped when it is
-// a direct file) or a slate, screenbugs/clock/ticker settings are mapped to
-// burned overlays. Each channel is rendered through render-channel-hls.mjs
-// into <outRoot>/<channelId>/<stamp>/ and a summary JSON is written for the
-// publish/patch steps.
+//   node render-channel-hls.mjs manifest.json [--out DIR] [--dry-run]
+//       [--upload https://your-worker.workers.dev --channel my-channel]
+//       [--token-env UPLOAD_TOKEN] [--keep-work]
 //
-//   node render-all-channels.mjs --firebase https://<db>.firebasedatabase.app \
-//     --out publish --hours 1 --max-height 480 --lead-hours 20 \
-//     [--summary summary.json] [--only id1,id2] [--font PATH]
+// Requires ffmpeg + ffprobe on PATH (https://ffmpeg.org/download.html).
+// Sources must be direct files/URLs you have the rights to — YouTube/Vimeo
+// embeds cannot be captured or re-encoded, so list those as slates or leave
+// them to the normal watch-page player (HLS off / after the window expires).
 //
-// Scope notes: manual slots and automated (day-template) schedules are both
-// expanded for the window and merged with manual taking priority where they
-// overlap (mirroring the watch engine, which only falls back to automated
-// sessions when no manual slot covers the time). Automated expansion ports
-// the watch engine's buildAutoDayTimeline semantics: channel-timezone day
-// matching (weekday/month/year/date filters), fixed start anchors, dynamic
-// sequencing, flood/fill-to-next-anchor folder entries, seeded folder
-// re-expansion per day, filler presets (pre/post roll, per-video for folder
-// entries in "every" mode, schedule-level gap fill) and tail repeat/filler
-// looping — all clamped to the channel-tz calendar day. YouTube/Vimeo slots
-// (manual or automated) become timed slates so the burned timeline stays
-// aligned with the guide. Per-channel notes are printed and included in the
-// summary (manualClips / autoClips / burnableClips / unburnableClips / gaps).
+// Manifest highlights (see manifest.example.json):
+//   startAt      ISO datetime the window starts airing
+//   width/height/fps/videoBitrate/audioBitrate/preset/segmentSeconds
+//   ticker       {text, speedPxPerSec, fontSize, color, position} or null
+//   clock        {enabled, timezone, format "HH:MM"|"HH:MM:SS", xPct, yPct,
+//                 fontSize, color} or null (burned from per-minute images;
+//                 with HH:MM:SS the seconds read :00 — minute-accurate)
+//   segments[]   {at, duration, src, srcStart, title,
+//                 bugs:[{src,x,y,w,opacity,from,to}]}  (x/y/w in % of frame;
+//                 at = seconds offset, ISO absolute, or omitted = next slot;
+//                 no src = colour slate; gaps between segments auto-slate)
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-// ---------- pure helpers (no fs/process — unit-testable) ----------
+const args = process.argv.slice(2);
+const VALUE_FLAGS = new Set(["--out", "--upload", "--channel", "--token-env", "--font", "--window-stamp", "--start-at", "--state-file", "--live-upload", "--live-archive", "--firebase", "--channel-id", "--live-buffer-chunks", "--live-direct-url"]);
+let manifestPath = null;
+for (let i = 0; i < args.length; i++) {
+  if (VALUE_FLAGS.has(args[i])) { i++; continue; }
+  if (!args[i].startsWith("--") && !manifestPath) manifestPath = args[i];
+}
+const opt = (name, dflt) => { const i = args.indexOf(name); return i >= 0 && args[i + 1] && !args[i + 1].startsWith("--") ? args[i + 1] : dflt; };
+const flag = (name) => args.includes(name);
+const DRY = flag("--dry-run");
+const KEEP_WORK = flag("--keep-work");
+const UPLOAD = opt("--upload", null);
+const CHANNEL = opt("--channel", "channel");
+const TOKEN_ENV = opt("--token-env", "UPLOAD_TOKEN");
+const FONT_OPT = opt("--font", null);
+const LIVE = String(opt("--live-upload", "") || "").replace(/\/+$/, "");
+const LIVE_ARCHIVE = flag("--live-archive");
+const ANNOUNCE_FIREBASE = String(opt("--firebase", "") || "").replace(/\/+$/, "");
+const ANNOUNCE_CHANNEL = String(opt("--channel-id", "") || "");
+// Announce "ready" only once this many chunks are actually being served
+// (default 20 = ~2min at 6s segments): IA serving advances in bursty sync
+// batches minutes apart, so a player joining at the first chunk drains its
+// buffer in one segment and freezes at the edge. Joining with ~2min of
+// already-served buffer keeps playback progressing between sync batches.
+const LIVE_BUFFER_CHUNKS = Math.max(1, parseInt(opt("--live-buffer-chunks", process.env.HLS_LIVE_BUFFER_CHUNKS || "20"), 10) || 20);
 
-export function fbList(v) {
-  if (Array.isArray(v)) return v.filter((x) => x != null);
-  if (v && typeof v === "object") {
-    return Object.keys(v).sort((a, b) => (isNaN(Number(a)) || isNaN(Number(b)) ? String(a).localeCompare(String(b)) : Number(a) - Number(b)))
-      .map((k) => v[k]).filter((x) => x != null);
-  }
-  return [];
-}
-export function hmsToSeconds(hms) {
-  if (hms == null) return 0;
-  const p = String(hms).trim().split(":");
-  if (p.length === 0) return 0;
-  const sec = parseFloat(p.pop());
-  if (!isFinite(sec) || sec < 0) return 0;
-  const min = p.length ? parseFloat(p.pop()) || 0 : 0;
-  const hr = p.length ? parseFloat(p.pop()) || 0 : 0;
-  return hr * 3600 + min * 60 + sec;
-}
-export function gdFileId(input) {
-  const raw = String(input || "").trim();
-  let m = raw.match(/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]{10,})/i);
-  if (m) return m[1];
-  m = raw.match(/docs\.google\.com\/file\/d\/([A-Za-z0-9_-]{10,})/i);
-  if (m) return m[1];
-  m = raw.match(/drive\.google\.com\/(?:open|uc|thumbnail)\?[^#]*\bid=([A-Za-z0-9_-]{10,})/i);
-  if (m) return m[1];
-  return /^[A-Za-z0-9_-]{25,}$/.test(raw) ? raw : null;
-}
-export function gdDirectUrl(input) {
-  return "https://drive.google.com/uc?export=download&id=" + encodeURIComponent(gdFileId(input) || String(input || ""));
-}
-export function slugSafe(s) {
-  return String(s || "channel").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "channel";
-}
-export function tileStartAt(nowMs, tileHours, leadMs) {
-  const tileMs = Math.max(3600000, Math.round(Number(tileHours) || 0) * 3600000);
-  return Math.ceil((nowMs + (leadMs || 0)) / tileMs) * tileMs;
-}
-function bugWindow(bug, total) {
-  const mode = bug.showMode || "always";
-  let from = 0, to = total;
-  if (mode === "at-end") { from = Math.max(0, total - (bug.showBeforeEnd != null ? Number(bug.showBeforeEnd) : 10)); }
-  else if (mode === "at-start" || mode === "timed") { from = Math.max(0, Number(bug.showDelay) || 0); }
-  if ((mode === "timed" || mode === "at-end") && Number(bug.showDuration) > 0) to = Math.min(total, from + Number(bug.showDuration));
-  return { from, to: Math.max(from, to) };
-}
-function bugXY(bug, wPct, aspect) {
-  const insetX = 2, insetY = 2 * (aspect || 16 / 9);
-  const offX = Number(bug.offsetX) || 0, offY = Number(bug.offsetY) || 0;
-  const pos = String(bug.position || "top-right");
-  if (pos === "fit-player") return { x: 0, y: 0, w: 100 };
-  const w = Math.min(100, Math.max(1, Number(bug.sizeInput) || 8));
-  let x = pos.includes("left") ? insetX + offX : 100 - w - Math.max(0, insetX - offX);
-  let y = pos.includes("top") ? insetY + offY : 94 - offY;
-  if (pos.includes("center")) x = (100 - w) / 2;
-  return { x: Math.round(Math.min(99, Math.max(0, x)) * 10) / 10, y: Math.round(Math.min(99, Math.max(0, y)) * 10) / 10, w };
-}
-function allFolderVideos(library, folderId) {
-  const out = [];
-  const walk = (fid) => {
-    for (const v of library) {
-      if ((v.parentId || null) !== (fid || null)) continue;
-      if (v.type === "folder") walk(v.id);
-      else out.push(v);
-    }
+function fail(msg) { console.error("render-channel-hls: " + msg); process.exit(1); }
+function warn(msg) { console.warn("warning: " + msg); }
+if (!manifestPath) fail("usage: node render-channel-hls.mjs <manifest.json> [--out DIR] [--dry-run] [--upload URL --channel ID]");
+
+let manifest;
+try { manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")); }
+catch (e) { fail("could not read manifest " + manifestPath + ": " + e.message); }
+
+const startAt = Date.parse(opt("--start-at", manifest.startAt || ""));
+if (!isFinite(startAt)) fail("manifest.startAt (or --start-at) must be an ISO datetime, e.g. 2026-12-21T18:00:00Z");
+const W = Math.max(160, Math.round(Number(manifest.width) || 1280));
+const H = Math.max(90, Math.round(Number(manifest.height) || 720));
+const FPS = Math.min(60, Math.max(1, Number(manifest.fps) || 25));
+const PRESET = String(manifest.preset || "veryfast");
+const VBIT = String(manifest.videoBitrate || "2500k");
+const ABIT = String(manifest.audioBitrate || "128k");
+const SEG_SEC = Math.max(2, Number(manifest.segmentSeconds) || 6);
+const MISMATCH = ["fit", "fill", "stretch"].includes(manifest.mismatch) ? manifest.mismatch : "fit";
+const stamp = new Date(startAt).toISOString().replace(/[-:T]/g, "").slice(0, 12);
+const channelSlug = String(CHANNEL).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "channel";
+const outDir = path.resolve(opt("--out", path.join("hls-out", channelSlug + "-" + stamp)));
+const workDir = path.join(outDir, "_work");
+const clockDir = path.join(workDir, "clock");
+const imageDir = path.join(workDir, "images");
+const BUG_LOCAL = new Map(); // remote bug URL -> downloaded local file
+const LIVE_STAMP = opt("--window-stamp", new Date(startAt).toISOString().slice(0, 10).replace(/-/g, "") + "-" + String(Math.floor(startAt / 1000) % 100000));
+const LIVE_PREFIX = channelSlug + "/" + LIVE_STAMP;
+const LIVE_ID = channelSlug + "-" + LIVE_STAMP;
+// Player-facing playlist URL. Always archive.org/download/... for IA: it is
+// the proven-playable URL in VLC/hls.js, and the workflow point job PATCHes
+// the same form at leg end. The direct item-server URL is used only as an
+// announce PROBE (it 403s while a new item is pending sync, and has never
+// been verified in VLC) — never announced. --live-direct-url /
+// HLS_LIVE_DIRECT_URL is retained for removal compatibility and currently
+// has no effect on the announced URL.
+let LIVE_URL = LIVE_ARCHIVE
+  ? "https://archive.org/download/" + LIVE_ID + "/index.m3u8"
+  : LIVE ? LIVE + "/hls/" + LIVE_PREFIX + "/index.m3u8" : null;
+const LIVE_DIRECT = String(opt("--live-direct-url", process.env.HLS_LIVE_DIRECT_URL || "1")).toLowerCase() !== "0";
+const liveEntries = []; // {name, duration, discontinuity}
+let liveNextChunk = 0;
+let liveUploadChain = Promise.resolve();
+let liveUploadError = null;
+// Single background worker uploading queued chunks in order (chunk PUT ->
+// playlist publish). Segments enqueue chunks as ffmpeg writes them and start
+// encoding the next programme immediately when ffmpeg closes, instead of
+// idling with the encoder stopped while the previous segment's backlog
+// uploads. item = {local, duration, discontinuity, entry?}; duration may be
+// corrected by the segment-close handler before/after the entry is created.
+function enqueueLiveUpload(item) {
+  const task = async () => {
+    const name = String(liveNextChunk).padStart(5, "0") + ".ts";
+    const entry = { name, duration: item.duration || SEG_SEC, discontinuity: !!item.discontinuity };
+    await putLiveRetry(LIVE_PREFIX + "/" + name, fs.readFileSync(item.local), "video/mp2t");
+    item.entry = entry;
+    liveEntries.push(entry);
+    liveNextChunk++;
+    await publishLivePlaylist(false);
+    console.log("  live uploaded " + name);
   };
-  walk(folderId);
-  return out;
+  liveUploadChain = liveUploadChain.then(task).catch((e) => { if (!liveUploadError) liveUploadError = e; });
+  return liveUploadChain;
 }
-function directSrc(platform, src) {
-  if (!src) return null;
-  if (platform === "direct") return String(src);
-  if (platform === "gdrive") return gdDirectUrl(src);
+let liveVerifyWant = "", liveVerifyBusy = false;
+let liveAnnounced = false;
+let liveDirectUrl = null, liveDirectBase = null, liveDirectTriedAt = 0; // IA item server playlist (fresher than the download CDN)
+let liveMetaFiles = []; // filenames from the last IA metadata fetch (another visibility signal)
+
+function parseAtSec(at, prevEnd) {
+  if (at == null || at === "") return prevEnd;
+  if (typeof at === "number" && isFinite(at)) return at;
+  const s = String(at).trim();
+  const hm = s.match(/^(\d+):([0-5]\d)(?::([0-5]\d(?:\.\d+)?))?$/);
+  if (hm) return Number(hm[1]) * 3600 + Number(hm[2]) * 60 + Number(hm[3] || 0);
+  const ms = Date.parse(s);
+  if (isFinite(ms)) return (ms - startAt) / 1000;
+  fail("segment.at not understood: " + JSON.stringify(at) + " (use seconds offset, HH:MM:SS offset, or ISO datetime)");
+  return prevEnd;
+}
+function probe(src) {
+  const r = spawnSync("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", src], { encoding: "utf8", timeout: 60000 });
+  if (r.error || r.status !== 0) return null;
+  try { return JSON.parse(r.stdout || "{}"); } catch (e) { return null; }
+}
+function findFont() {
+  if (FONT_OPT) return fs.existsSync(FONT_OPT) ? FONT_OPT : null;
+  if (process.env.HLS_FONT && fs.existsSync(process.env.HLS_FONT)) return process.env.HLS_FONT;
+  const candidates = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/Library/Fonts/Arial.ttf",
+    "C:\\Windows\\Fonts\\arialbd.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf",
+  ];
+  for (const c of candidates) if (fs.existsSync(c)) return c;
   return null;
 }
+const FONT = findFont();
+if ((manifest.ticker || (manifest.clock && manifest.clock.enabled)) && !FONT && !DRY)
+  warn("no font found for burned ticker/clock (pass --font PATH or set HLS_FONT) — those overlays will be skipped");
+if ((manifest.ticker || (manifest.clock && manifest.clock.enabled)) && !FONT && DRY)
+  warn("no font found (dry-run) — ticker/clock would be skipped without --font");
 
-// ---------- automated-schedule helpers (ported from src/watch.html) ----------
+function fmtClock(ms, tz, withSec) {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: tz || "UTC", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).formatToParts(new Date(ms));
+    const g = (t) => { const p = parts.find((x) => x.type === t); return p ? p.value : "00"; };
+    return g("hour") + ":" + g("minute") + (withSec ? ":" + "00" : ""); // per-minute images: seconds are :00
+  } catch (e) { return "00:00"; }
+}
+function escFilterPath(p) { return String(p).replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'"); }
+function escDrawText(s) { return String(s).replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'").replace(/%/g, "\\%"); }
 
-export function hashSeedString(str) {
-  let h = 2166136261;
-  const s = String(str);
-  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return h >>> 0;
-}
-export function mulberry32(seed) {
-  let a = seed >>> 0;
-  return function () {
-    a |= 0; a = (a + 0x6D2B79F5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-export function seededShuffle(arr, seed) {
-  const a = [...arr];
-  const rnd = mulberry32(seed >>> 0);
-  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const tmp = a[i]; a[i] = a[j]; a[j] = tmp; }
-  return a;
-}
-export function secondsToHMS(secs) {
-  if (!isFinite(secs) || secs < 0) secs = 0;
-  const totalMs = Math.round(secs * 1000);
-  const h = Math.floor(totalMs / 3600000), m = Math.floor((totalMs % 3600000) / 60000), s = Math.floor((totalMs % 60000) / 1000), ms = totalMs % 1000;
-  const base = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  if (ms === 0) return base;
-  return base + "." + String(ms).padStart(3, "0").replace(/0+$/, "");
-}
-export function validTimezoneName(tz) {
-  try { new Intl.DateTimeFormat("en-GB", { timeZone: tz }); return tz; } catch (e) { return "UTC"; }
-}
-export function formatDateInZoneMs(ms, tz) {
-  try {
-    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(ms));
-    const obj = {};
-    parts.forEach((p) => { if (p.type !== "literal") obj[p.type] = p.value; });
-    if (!obj.year || !obj.month || !obj.day) throw new Error("bad date parts");
-    return `${obj.year}-${obj.month}-${obj.day}`;
-  } catch (e) {
-    return new Date(ms).toISOString().slice(0, 10);
+// ---- normalise + gap-fill the segment list ----
+const rawSegs = Array.isArray(manifest.segments) ? manifest.segments : [];
+if (!rawSegs.length) fail("manifest.segments is empty");
+let cursor = 0;
+const segs = [];
+for (const [i, s] of rawSegs.entries()) {
+  const at = parseAtSec(s.at, cursor);
+  let dur = Number(s.duration) || 0;
+  if (!dur && s.src) { const pr = probe(String(s.src)); dur = pr && pr.format && pr.format.duration ? Math.floor(Number(pr.format.duration)) : 0; }
+  if (!(dur > 0)) fail("segment " + i + " (" + (s.title || s.src || "slate") + ") needs a positive duration");
+  if (Math.abs(at - cursor) > 0.5) {
+    if (at < cursor - 0.5) fail("segment " + i + " overlaps the previous one (at=" + at + "s, previous ends " + cursor + "s)");
+    segs.push({ at: cursor, duration: at - cursor, src: null, title: "Off air", bugs: [], _gap: true });
   }
+  segs.push({ ...s, at, duration: dur, _index: segs.length });
+  cursor = at + dur;
 }
-export function zonedWallClockToUtcMs(wallClockStr, timeZone) {
-  if (!wallClockStr) return null;
-  const match = String(wallClockStr).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
-  if (!match) return null;
-  const Y = parseInt(match[1], 10), MO = parseInt(match[2], 10) - 1, D = parseInt(match[3], 10), H = parseInt(match[4], 10), MI = parseInt(match[5], 10), SE = match[6] ? parseInt(match[6], 10) : 0;
-  const tz = validTimezoneName(timeZone);
-  try {
-    let utcGuess = Date.UTC(Y, MO, D, H, MI, SE);
-    const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-    for (let i = 0; i < 3; i++) {
-      const parts = fmt.formatToParts(new Date(utcGuess));
-      const obj = {};
-      parts.forEach((p) => { if (p.type !== "literal") obj[p.type] = p.value; });
-      const producedH = obj.hour === "24" ? "00" : obj.hour;
-      const producedMs = Date.UTC(parseInt(obj.year, 10), parseInt(obj.month, 10) - 1, parseInt(obj.day, 10), parseInt(producedH, 10), parseInt(obj.minute, 10), parseInt(obj.second, 10));
-      const wantedMs = Date.UTC(Y, MO, D, H, MI, SE);
-      const diff = wantedMs - producedMs;
-      if (diff === 0) break;
-      utcGuess += diff;
-    }
-    return utcGuess;
-  } catch (e) { return null; }
-}
-function zonedMinuteSecond(ms, tz) {
-  try {
-    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: tz, minute: "2-digit", second: "2-digit", hour: "2-digit", hour12: false }).formatToParts(new Date(ms));
-    const o = {};
-    parts.forEach((p) => { if (p.type !== "literal") o[p.type] = p.value; });
-    return { minute: parseInt(o.minute, 10) || 0, second: parseInt(o.second, 10) || 0 };
-  } catch (e) {
-    const d = new Date(ms);
-    return { minute: d.getMinutes(), second: d.getSeconds() };
-  }
-}
-export function addDaysToDayStr(dayStr, n) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dayStr || ""));
-  if (!m) return dayStr;
-  const ms = Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10), 12, 0, 0) + n * 86400000;
-  return new Date(ms).toISOString().slice(0, 10);
-}
-export function autoScheduleMatchesDay(a, dayStr) {
-  const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dayStr || ""));
-  if (!dm) return false;
-  const year = parseInt(dm[1], 10), month = parseInt(dm[2], 10) - 1, day = parseInt(dm[3], 10);
-  if (!isFinite(year) || !isFinite(month) || !isFinite(day)) return false;
-  const dow = new Date(Date.UTC(year, month, day, 12, 0, 0)).getUTCDay();
-  const years = fbList(a && a.years).map(Number).filter(isFinite);
-  const months = fbList(a && a.months).map(Number).filter(isFinite);
-  const days = fbList(a && a.days).map(Number).filter(isFinite);
-  const dates = fbList(a && a.dates).map((d) => String(d));
-  if (years.length && !years.includes(year)) return false;
-  if (months.length && !months.includes(month)) return false;
-  if (days.length && !days.includes(dow)) return false;
-  if (dates.length && !dates.includes(dayStr)) return false;
-  return true;
-}
-export function migrateAutoScheduleLocal(aIn) {
-  if (!aIn || typeof aIn !== "object") return aIn;
-  const a = { ...aIn, items: fbList(aIn.items).map((it) => (it && typeof it === "object" ? { ...it } : it)) };
-  try {
-    const seen = new Set();
-    const out = [];
-    for (const raw0 of fbList(a.dates)) {
-      const raw = String(raw0 || "").trim();
-      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
-      if (!m) continue;
-      const Y = parseInt(m[1], 10), M = parseInt(m[2], 10), D = parseInt(m[3], 10);
-      if (!(M >= 1 && M <= 12 && D >= 1 && D <= 31)) continue;
-      const chk = new Date(Date.UTC(Y, M - 1, D));
-      if (chk.getUTCFullYear() !== Y || chk.getUTCMonth() !== M - 1 || chk.getUTCDate() !== D) continue;
-      if (!seen.has(raw)) { seen.add(raw); out.push(raw); }
-    }
-    out.sort();
-    a.dates = out;
-  } catch (e) { a.dates = []; }
-  if (!a._etzv2) {
-    const hasStart = a.items.some((it) => it && it.startType);
-    if (!hasStart) {
-      if (a.trigger === "time" && a.time) {
-        a.items.forEach((it, i) => { it.startType = i === 0 ? "fixed" : "dynamic"; if (i === 0) it.startTime = a.time || "08:00"; });
-      } else {
-        a.items.forEach((it) => { it.startType = "dynamic"; });
-      }
-    }
-  }
-  a.items.forEach((it) => {
-    if (!it || typeof it !== "object") return;
-    it.fillerIds = fbList(it.fillerIds).map(Number).filter(isFinite);
-    if (it.fillerMode !== "every") it.fillerMode = "once";
-    it.screenbugIds = fbList(it.screenbugIds).map(Number).filter(isFinite);
-    if (it.hideGlobalBugs !== true) it.hideGlobalBugs = false;
-    if (!it.startType) it.startType = "dynamic";
-    if (it.startType === "fixed" && !it.startTime) it.startTime = a.time || "08:00";
-    if (it.order === "random") it.order = "shuffle";
-    if (it.order !== "chronological") it.order = "shuffle";
-    if (it.kind !== "video" && it.kind !== "folder") it.kind = "video";
-    if (!it.playMode) it.playMode = "count";
-    if (!it.guideMode) it.guideMode = "normal";
-  });
-  if (a.tailMode !== "filler" && a.tailMode !== "repeat") a.tailMode = (a.trigger === "after") ? "repeat" : "offair";
-  return a;
-}
-export function allFolderVideosWatch(library, folderId) {
-  const videos = [];
-  function walk(fid) {
-    const children = library.filter((v) => v && (v.parentId || null) === (fid || null));
-    const folders = children.filter((v) => v.type === "folder").sort((a, b) => (a.title || "").localeCompare(b.title || ""));
-    const vids = children.filter((v) => v.type !== "folder");
-    folders.forEach((f) => walk(f.id));
-    vids.forEach((v) => videos.push(v));
-  }
-  walk(folderId);
-  return videos;
-}
-export function expandFolderToPlaylistAuto(folder, playMode, playCount, playDuration, order, startVideoId, seed, library) {
-  let pool = allFolderVideosWatch(library, folder.id);
-  if (pool.length === 0) return [];
-  if (order === "chronological" && startVideoId) {
-    const idx = pool.findIndex((v) => Number(v.id) === Number(startVideoId));
-    if (idx > 0) pool = [...pool.slice(idx), ...pool.slice(0, idx)];
-  }
-  if (order === "random" || order === "shuffle") pool = seededShuffle(pool, (typeof seed === "number" && isFinite(seed) ? seed : hashSeedString(String(folder.id))));
-  const result = [];
-  if (playMode === "count") {
-    const n = Math.max(1, parseInt(playCount, 10) || 1);
-    for (let i = 0; i < n; i++) result.push({ ...pool[i % pool.length] });
-  } else if (playMode === "duration") {
-    const target = hmsToSeconds(playDuration) || 1800;
-    let acc = 0, i = 0;
-    while (acc < target && i < pool.length) {
-      const v = pool[i];
-      const d = hmsToSeconds(v.durationString);
-      if (d <= 0) { i++; continue; }
-      result.push({ ...v }); acc += d; i++;
-    }
-  } else if (playMode === "flood") {
-    const target = hmsToSeconds(playDuration) || 1800;
-    let acc = 0, i = 0;
-    while (acc < target && i < 500) {
-      const v = pool[i % pool.length];
-      const d = hmsToSeconds(v.durationString);
-      const rem = target - acc;
-      if (d <= 0) { i++; continue; }
-      if (d > rem) {
-        const nc = { ...v, durationString: secondsToHMS(rem) };
-        if (nc.srcStart != null && nc.srcEnd != null && isFinite(nc.srcStart)) nc.srcEnd = nc.srcStart + rem;
-        result.push(nc); acc = target; break;
-      }
-      result.push({ ...v }); acc += d; i++;
-    }
-  }
-  return result;
-}
-export function trimClipsToSecsAuto(clips, maxSecs) {
-  if (!Array.isArray(clips)) return [];
-  if (!(maxSecs > 0)) return [];
+const totalDur = cursor;
+const expiresAt = startAt + totalDur * 1000;
+for (const s of segs) { s.airStartISO = new Date(startAt + s.at * 1000).toISOString(); s.airEndISO = new Date(startAt + (s.at + s.duration) * 1000).toISOString(); }
+
+function clockMinutesFor(seg) {
+  const ck = manifest.clock;
+  if (!ck || !ck.enabled || !FONT) return [];
+  const airStart = startAt + seg.at * 1000, airEnd = airStart + seg.duration * 1000;
+  const withSec = String(ck.format || "HH:MM").includes("SS");
   const out = [];
-  let acc = 0;
-  for (const c of clips) {
-    if (!c || typeof c !== "object") continue;
-    const d = hmsToSeconds(c.durationString);
-    if (!(d > 0)) continue;
-    const rem = maxSecs - acc;
-    if (!(rem > 0)) break;
-    if (d <= rem) { out.push(c); acc += d; }
-    else {
-      const nc = { ...c, durationString: secondsToHMS(rem) };
-      if (nc.srcStart != null && nc.srcEnd != null && isFinite(nc.srcStart)) nc.srcEnd = nc.srcStart + rem;
-      out.push(nc); acc += rem; break;
+  let t = Math.floor(airStart / 60000) * 60000;
+  for (; t < airEnd; t += 60000) {
+    const from = Math.max(0, (t - airStart) / 1000);
+    const to = Math.min(seg.duration, (t + 60000 - airStart) / 1000);
+    if (to > from) out.push({ label: fmtClock(t, ck.timezone || manifest.timezone, withSec), from, to });
+  }
+  return out.length > 240 ? null : out; // null = too many minutes for one segment; caller warns
+}
+
+function ensureClockPng(label, fontSize, color) {
+  const wpx = Math.max(80, Math.ceil(label.length * fontSize * 0.66) + 20);
+  const hpx = Math.ceil(fontSize * 1.7);
+  const name = "clock_" + label.replace(/[^0-9]+/g, "") + "_" + fontSize + ".png";
+  const file = path.join(clockDir, name);
+  if (!fs.existsSync(file)) {
+    fs.mkdirSync(clockDir, { recursive: true });
+    const vf = "drawtext=fontfile='" + escFilterPath(FONT) + "':text='" + escDrawText(label) + "':fontsize=" + fontSize + ":fontcolor=" + escDrawText(color || "white") + ":x=10:y=(h-text_h)/2,format=rgba";
+    const r = spawnSync("ffmpeg", ["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black@0.0:s=" + wpx + "x" + hpx, "-vf", vf, "-frames:v", "1", file], { encoding: "utf8", timeout: 60000 });
+    if (r.status !== 0) { warn("clock image failed for " + label + ": " + String(r.stderr || "").slice(0, 300)); return null; }
+  }
+  return file;
+}
+
+async function materializeRemoteImages() {
+  if (DRY) return;
+  const urls = new Set();
+  for (const s of segs) for (const b of s.bugs || []) {
+    if (b && b.src && /^https?:\/\//i.test(String(b.src))) urls.add(String(b.src));
+  }
+  let i = 0;
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const type = String(res.headers.get("content-type") || "").toLowerCase();
+      let ext = (String(url).split(/[?#]/)[0].match(/\.(png|jpe?g|gif|webp|bmp|avif)$/i) || [])[1] || "";
+      if (!ext) ext = type.includes("png") ? "png" : type.includes("jpeg") || type.includes("jpg") ? "jpg" : type.includes("gif") ? "gif" : type.includes("webp") ? "webp" : "png";
+      fs.mkdirSync(imageDir, { recursive: true });
+      const file = path.join(imageDir, "bug-" + i++ + "." + ext.toLowerCase());
+      fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+      BUG_LOCAL.set(url, file);
+      console.log("downloaded bug image: " + url + " -> " + path.basename(file));
+    } catch (e) {
+      warn("could not download bug image " + url + " (" + e.message + "); using remote URL");
     }
+  }
+}
+
+function stillImageInputArgs(src, duration, framerate = FPS) {
+  const clean = String(src).split(/[?#]/)[0].toLowerCase();
+  // Animated image formats already carry multiple frames, so use generic
+  // stream looping. Still images (including extensionless CDN URLs, which
+  // FFmpeg otherwise probes as a one-frame png/jpeg demuxer that rejects
+  // "-loop") must be forced through image2, whose loop option repeats them.
+  if (/\.(gif|webp)$/.test(clean)) return ["-stream_loop", "-1", "-t", String(duration), "-i", String(src)];
+  return ["-f", "image2", "-loop", "1", "-framerate", String(framerate), "-t", String(duration), "-i", String(src)];
+}
+
+function buildSegmentArgs(seg, intermediate, streamDir = null) {
+  const inputs = [];
+  let nInputs = 0;
+  let hasAudio = false;
+  if (seg.src) {
+    const p = probe(String(seg.src));
+    hasAudio = !!(p && Array.isArray(p.streams) && p.streams.some((st) => st.codec_type === "audio"));
+    if (!p) warn("could not probe " + seg.src + " (assuming it has audio; ffmpeg will say if not)");
+    inputs.push(...(seg.loop ? ["-stream_loop", "-1"] : []), ...(seg.srcStart ? ["-ss", String(seg.srcStart)] : []), "-t", String(seg.duration), "-i", String(seg.src)); nInputs++;
+  } else {
+    const col = String(seg.color || "#000000").replace("#", "0x");
+    inputs.push("-f", "lavfi", "-i", "color=c=" + col + ":s=" + W + "x" + H + ":r=" + FPS + ":d=" + seg.duration); nInputs++;
+  }
+  const bugIdx = [];
+  (seg.bugs || []).forEach((b) => { if (b && b.src) { bugIdx.push(nInputs); inputs.push(...stillImageInputArgs(BUG_LOCAL.get(String(b.src)) || b.src, seg.duration)); nInputs++; } });
+  const clockMins = clockMinutesFor(seg);
+  if (clockMins === null) warn("segment " + seg._index + ": clock skipped (too many minutes in one segment)");
+  const clockIdx = [];
+  if (clockMins && clockMins.length) {
+    const fsPx = Math.max(10, Math.round(Number((manifest.clock || {}).fontSize) || H * 0.045));
+    for (const m of clockMins) {
+      const png = ensureClockPng(m.label, fsPx, (manifest.clock || {}).color);
+      if (png) { m._input = nInputs; clockIdx.push(m); inputs.push(...stillImageInputArgs(png, seg.duration, 1)); nInputs++; }
+    }
+  }
+  let anullIdx = -1;
+  if (!seg.src || !hasAudio) { anullIdx = nInputs; inputs.push("-f", "lavfi", "-t", String(seg.duration), "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"); nInputs++; }
+
+  const norm = MISMATCH === "fill"
+    ? "scale=" + W + ":" + H + ":force_original_aspect_ratio=increase,crop=" + W + ":" + H + ",setsar=1"
+    : MISMATCH === "stretch" ? "scale=" + W + ":" + H + ",setsar=1"
+    : "scale=" + W + ":" + H + ":force_original_aspect_ratio=decrease,pad=" + W + ":" + H + ":(ow-iw)/2:(oh-ih)/2,setsar=1";
+  const chain = ["[0:v]" + norm + ",fps=" + FPS + ",settb=AVTB,setpts=PTS-STARTPTS[vbase]"];
+  let cur = "vbase", step = 0;
+  (seg.bugs || []).filter((b) => b && b.src).forEach((b, k) => {
+    const ii = bugIdx[k];
+    const bw = Math.max(8, Math.round(W * (Number(b.w) || 10) / 100));
+    const op = Math.min(1, Math.max(0.05, (b.opacity == null ? 100 : Number(b.opacity)) / 100)).toFixed(2);
+    const from = Math.max(0, Number(b.from) || 0), to = b.to == null ? seg.duration : Math.min(seg.duration, Number(b.to));
+    chain.push("[" + ii + ":v]scale=" + bw + ":-1:flags=lanczos,format=rgba,colorchannelmixer=aa=" + op + "[bug" + ii + "]");
+    const nxt = "v" + (++step);
+    chain.push("[" + cur + "][bug" + ii + "]overlay=x='(main_w*" + (Number(b.x) || 0) / 100 + ")':y='(main_h*" + (Number(b.y) || 0) / 100 + ")':enable='between(t," + from + "," + to + ")'[" + nxt + "]");
+    cur = nxt;
+  });
+  for (const m of clockIdx) {
+    const ck = manifest.clock || {};
+    const nxt = "v" + (++step);
+    const clabel = "clock" + m._input;
+    chain.push("[" + m._input + ":v]fps=" + FPS + ",format=rgba,settb=AVTB,setpts=PTS-STARTPTS[" + clabel + "]");
+    chain.push("[" + cur + "][" + clabel + "]overlay=x='(main_w*" + (Number(ck.xPct) || 2) / 100 + ")':y='(main_h*" + (Number(ck.yPct) || 4) / 100 + ")':enable='between(t," + m.from.toFixed(2) + "," + m.to.toFixed(2) + ")'[" + nxt + "]");
+    cur = nxt;
+  }
+  if (manifest.ticker && FONT && String(manifest.ticker.text || "").trim()) {
+    const tk = manifest.ticker;
+    const tfile = path.join(workDir, "ticker-" + seg._index + ".txt");
+    if (!DRY) { fs.mkdirSync(workDir, { recursive: true }); fs.writeFileSync(tfile, String(tk.text).replace(/\s*\n\s*/g, " ")); }
+    const fsPx = Math.max(10, Math.round(Number(tk.fontSize) || H * 0.04));
+    const speed = Math.max(10, Number(tk.speedPxPerSec) || Math.round(W * 0.22));
+    const y = String(tk.position || "bottom").toLowerCase().startsWith("top") ? "12" : "H-text_h-12";
+    const nxt = "v" + (++step);
+    chain.push("[" + cur + "]drawtext=textfile='" + escFilterPath(tfile) + "':fontfile='" + escFilterPath(FONT) + "':fontsize=" + fsPx + ":fontcolor=" + escDrawText(tk.color || "white") + ":box=1:boxcolor=black@0.55:boxborderw=10:x='W-mod(t*" + speed + "\\,W+text_w)':y='" + y + "'[" + nxt + "]");
+    cur = nxt;
+  }
+  chain.push("[" + cur + "]format=yuv420p[vout]");
+  if (anullIdx >= 0) chain.push("[" + anullIdx + ":a]aresample=async=1000:first_pts=0,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,atrim=0:" + seg.duration + ",asetpts=PTS-STARTPTS[aout]");
+  else chain.push("[0:a]aresample=async=1000:first_pts=0,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,atrim=0:" + seg.duration + ",asetpts=PTS-STARTPTS[aout]");
+
+  if (streamDir) {
+    const gop = Math.max(1, Math.round(FPS * SEG_SEC));
+    const vbNum = (parseFloat(VBIT) || 2500) * (/m/i.test(VBIT) ? 1000 : 1);
+    return ["-y", ...inputs, "-filter_complex", chain.join(";"), "-map", "[vout]", "-map", "[aout]",
+      "-c:v", "libx264", "-preset", PRESET, "-b:v", String(VBIT), "-maxrate", String(VBIT), "-bufsize", Math.round(vbNum * 2) + "k",
+      "-g", String(gop), "-keyint_min", String(gop), "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-b:a", ABIT, "-ar", "48000", "-ac", "2", "-t", String(seg.duration),
+      "-f", "hls", "-hls_time", String(SEG_SEC), "-hls_playlist_type", "event",
+      "-hls_segment_filename", path.join(streamDir, "%05d.ts"), path.join(streamDir, "prog.m3u8")];
+  }
+  return ["-y", ...inputs, "-filter_complex", chain.join(";"), "-map", "[vout]", "-map", "[aout]",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", "-t", String(seg.duration), intermediate];
+}
+
+function run(cmd, cmdArgs, label) {
+  return new Promise((resolve, reject) => {
+    console.log("• " + label);
+    if (DRY) { console.log("  " + cmd + " " + cmdArgs.join(" ")); return resolve(0); }
+    const p = spawn(cmd, cmdArgs, { stdio: ["ignore", "inherit", "inherit"] });
+    p.on("error", (e) => reject(new Error(cmd + " failed to start (" + e.message + ") — is ffmpeg installed and on PATH?")));
+    p.on("close", (code) => code === 0 ? resolve(0) : reject(new Error(label + " failed with exit code " + code)));
+  });
+}
+
+function liveHeaders(type) {
+  const token = process.env[TOKEN_ENV] || "";
+  return { "Content-Type": type, ...(token ? { "X-Upload-Token": token } : {}) };
+}
+async function putFetch(url, opts) {
+  // IA PUTs can stall indefinitely; without a timeout the retry logic never
+  // engages and the leg hangs silently after "live announce armed".
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), 30000);
+  try { return await fetch(url, { ...opts, signal: c.signal }); }
+  catch (e) { if (e && e.name === "AbortError") { const err = new Error("PUT timed out after 30s: " + url); err.status = 0; throw err; } throw e; }
+  finally { clearTimeout(t); }
+}
+async function putLive(key, body, type) {
+  if (LIVE_ARCHIVE) {
+    const access = process.env.IA_ACCESS_KEY || "";
+    const secret = process.env.IA_SECRET_KEY || "";
+    if (!access || !secret) throw new Error("IA_ACCESS_KEY/IA_SECRET_KEY not set");
+    const file = String(key).split("/").pop();
+    // IA S3-like API: PUT straight to s3.us.archive.org/<item>/<file> with
+    // "Authorization: LOW <access>:<secret>". (archive.org/upload/... 307s
+    // to a storage node and fetch strips Authorization on redirect.)
+    const res = await putFetch("https://s3.us.archive.org/" + LIVE_ID + "/" + file, {
+      method: "PUT",
+      headers: {
+        "Authorization": "LOW " + access + ":" + secret,
+        "Content-Type": type,
+        "x-archive-auto-make-bucket": "1",
+        "x-archive-queue-derive": "0",
+        "x-archive-meta01-collection": "opensource",
+        "x-archive-meta02-mediatype": "video",
+        "x-archive-meta03-title": "Canal Creator HLS " + LIVE_ID,
+      },
+      body,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      const err = new Error("PUT s3.us.archive.org/" + LIVE_ID + "/" + file + " HTTP " + res.status + " " + txt.slice(0, 200));
+      err.status = res.status;
+      const ra = parseInt(res.headers.get("retry-after") || "", 10);
+      if (isFinite(ra)) err.retryAfter = ra;
+      throw err;
+    }
+    return res;
+  }
+  const res = await putFetch(LIVE + "/hls/" + key, { method: "PUT", headers: liveHeaders(type), body });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => "");
+    const err = new Error("PUT /hls/" + key + " HTTP " + res.status + " " + txt.slice(0, 200));
+    err.status = res.status;
+    const ra = parseInt(res.headers.get("retry-after") || "", 10);
+    if (isFinite(ra)) err.retryAfter = ra;
+    throw err;
+  }
+  return res;
+}
+async function putLiveRetry(key, body, type, tries = 12) {
+  // IA intermittently 429/503s under parallel load; a few seconds of retries
+  // was enough to kill a whole channel leg at segment-end flush. Back off
+  // exponentially (honouring Retry-After) for up to ~4 min per file instead —
+  // encoding continues meanwhile, the pump catches up when IA recovers.
+  let lastErr = null;
+  for (let i = 0; i < tries; i++) {
+    try { return await putLive(key, body, type); }
+    catch (e) {
+      lastErr = e;
+      if (i < tries - 1) {
+        let wait = Math.min(30000, 1000 * Math.pow(2, i)) + Math.floor(Math.random() * 500);
+        if (e && isFinite(e.retryAfter)) wait = Math.min(60000, Math.max(wait, e.retryAfter * 1000));
+        if (i >= 1) warn("live upload retrying " + key + " (attempt " + (i + 1) + "/" + tries + ", HTTP " + ((e && e.status) || "?") + ") — " + ((e && e.message) || e));
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+  }
+  throw lastErr;
+}
+function buildLivePlaylist(final) {
+  const target = Math.max(1, Math.ceil(Math.max(SEG_SEC, ...liveEntries.map((e) => e.duration || 0))));
+  const lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:" + target, "#EXT-X-MEDIA-SEQUENCE:0"];
+  if (!final) lines.push("#EXT-X-PLAYLIST-TYPE:EVENT");
+  let cum = 0;
+  for (const e of liveEntries) {
+    if (e.discontinuity) lines.push("#EXT-X-DISCONTINUITY");
+    lines.push("#EXT-X-PROGRAM-DATE-TIME:" + new Date(startAt + cum * 1000).toISOString());
+    cum += e.duration || SEG_SEC;
+    lines.push("#EXTINF:" + Number(e.duration || SEG_SEC).toFixed(3) + ",");
+    lines.push(e.name);
+  }
+  if (final) lines.push("#EXT-X-ENDLIST");
+  return lines.join("\n") + "\n";
+}
+async function verifyLiveWorker() {
+  if (liveVerifyBusy) return;
+  liveVerifyBusy = true;
+  try {
+    while (liveVerifyWant) {
+      const want = liveVerifyWant;
+      const t0 = Date.now();
+      let seen = false;
+      while (Date.now() - t0 < 180000) {
+        try {
+          const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store", headers: { "User-Agent": "CanalCreator-HLS/1.0" } });
+          if (r.ok && (await r.text()).includes(want)) { seen = true; break; }
+        } catch (e) { /* keep polling */ }
+        if (liveVerifyWant !== want) break;
+        await new Promise((res) => setTimeout(res, 6000));
+      }
+      const lag = Math.round((Date.now() - t0) / 1000);
+      if (seen && lag >= 20) console.log("  note: players can now see " + want + " (IA took ~" + lag + "s to serve the playlist update)");
+      if (!seen && liveVerifyWant === want) {
+        console.log("  WARNING: playlist update " + want + " still not served by IA after 180s — players will lag behind the stream");
+        liveVerifyWant = "";
+      }
+      if (liveVerifyWant === want) liveVerifyWant = "";
+    }
+  } finally { liveVerifyBusy = false; }
+}
+function noteLiveVisible(name) {
+  if (!LIVE_ARCHIVE || !name) return;
+  liveVerifyWant = name;
+  void verifyLiveWorker();
+}
+async function discoverLiveDirect() {
+  // archive.org/download/... lags (CDN + staging->server sync); the item's own
+  // server (metadata d1+dir) serves the files as soon as they land there, and
+  // download.php reads from that same server. Both hosts are probed
+  // independently; the announce fires only when a PLAYLIST fetched from a host
+  // contains the target chunk, and that host's URL becomes the announced
+  // player URL (segments stay relative). Metadata/chunk probes are diagnostic
+  // only — announcing on them alone sent VLC to URLs IA still 403/404'd.
+  // Also refreshes liveMetaFiles (metadata API file list) as a diagnostic.
+  const throttleMs = liveDirectUrl ? 60000 : 15000;
+  if (!LIVE_ARCHIVE || Date.now() - liveDirectTriedAt < throttleMs) return;
+  liveDirectTriedAt = Date.now();
+  try {
+    const r = await fetch("https://archive.org/metadata/" + encodeURIComponent(LIVE_ID), { cache: "no-store", headers: { "User-Agent": "CanalCreator-HLS/1.0" } });
+    if (!r.ok) return;
+    const md = await r.json();
+    if (!md) return;
+    if (Array.isArray(md.files)) liveMetaFiles = md.files.map((f) => f && f.name).filter(Boolean);
+    if (md.d1 && md.dir && !liveDirectUrl) {
+      liveDirectBase = "https://" + md.d1 + md.dir;
+      liveDirectUrl = liveDirectBase + "/index.m3u8";
+      console.log("  live announce: direct item server " + liveDirectUrl);
+    }
+  } catch (e) { /* retry next round */ }
+}
+async function announceLiveReady() {
+  // Point Firebase (watch page + the logged URL for VLC) at the stream only
+  // once players can actually fetch a playlist containing a segment. Players
+  // that connect before the first chunk exists fail permanently instead of
+  // polling, so announcing early breaks live joining.
+  if (liveAnnounced || !ANNOUNCE_FIREBASE || !ANNOUNCE_CHANNEL || !LIVE_URL) return;
+  liveAnnounced = true;
+  const name = liveEntries.length ? liveEntries[liveEntries.length - 1].name : "";
+  const t0 = Date.now();
+  let seen = false, seenVia = "", lastProgress = 0, round = 0, chunkAgree = 0;
+  let pDl = "?", pPl = "?", pChunk = "?", pMeta = "?";
+  console.log("live announce: polling player URL until first chunk is served" + (name ? " (" + name + ")" : ""));
+  while (Date.now() - t0 < 600000) {
+    round++;
+    try {
+      const r = await fetch(LIVE_URL + "?cb=" + Date.now(), { cache: "no-store", headers: { "User-Agent": "CanalCreator-HLS/1.0" } });
+      if (!r.ok) pDl = "HTTP " + r.status;
+      else {
+        const t = await r.text();
+        pDl = (t.match(/\.ts\b/g) || []).length + " chunk(s)";
+        if (!name || t.includes(name)) { seen = true; seenVia = "archive.org/download playlist"; break; }
+      }
+    } catch (e) { pDl = "err " + e.message; }
+    if (LIVE_ARCHIVE && name) {
+      await discoverLiveDirect();
+      pMeta = liveMetaFiles.includes(name) ? "has " + name : liveMetaFiles.length + " file(s), no " + name;
+      if (liveDirectUrl) {
+        try {
+          const r2 = await fetch(liveDirectUrl + "?cb=" + Date.now(), { cache: "no-store", headers: { "User-Agent": "CanalCreator-HLS/1.0" } });
+          if (!r2.ok) pPl = "HTTP " + r2.status;
+          else {
+            const t2 = await r2.text();
+            pPl = (t2.match(/\.ts\b/g) || []).length + " chunk(s)";
+            if (t2.includes(name)) {
+              seen = true; seenVia = "direct item server playlist";
+              break;
+            }
+          }
+        } catch (e) { pPl = "err " + e.message; }
+        if (round % 3 === 1 && liveDirectBase) { // chunk probes every ~15s (Range may be ignored)
+          let directOk = false;
+          try {
+            const r3 = await fetch(liveDirectBase + "/" + name, { headers: { "User-Agent": "CanalCreator-HLS/1.0", Range: "bytes=0-0" } });
+            directOk = r3.ok || r3.status === 206;
+            pChunk = "direct HTTP " + r3.status;
+          } catch (e) { pChunk = "direct err " + e.message; }
+          try {
+            const r4 = await fetch("https://archive.org/download/" + LIVE_ID + "/" + name, { headers: { "User-Agent": "CanalCreator-HLS/1.0", Range: "bytes=0-0" } });
+            pChunk += " / download HTTP " + r4.status;
+          } catch (e) { pChunk += " / download err " + e.message; }
+          // Fallback signal: IA throttles playlist fetches from runner IPs
+          // (403s, observed minutes into polling) while chunk files serve
+          // fine. If the chunk file is on the item server AND IA metadata
+          // lists it, in two consecutive probes, announce the download URL —
+          // players on residential IPs are not throttled the same way.
+          // (A fetched playlist containing the chunk is still preferred and
+          // checked every round above.)
+          if (directOk && liveMetaFiles.includes(name)) chunkAgree++;
+          else chunkAgree = 0;
+          if (chunkAgree >= 2) { seen = true; seenVia = "chunk file + metadata (playlist probes throttled)"; break; }
+        }
+      }
+    }
+    const elapsed = Date.now() - t0;
+    if (elapsed - lastProgress >= 60000) {
+      lastProgress = elapsed;
+      console.log("  live announce: still waiting for " + (name || "(playlist)") + " (" + Math.round(elapsed / 1000) + "s) [download playlist: " + pDl + "; direct playlist: " + pPl + "; chunk: " + pChunk + "; metadata: " + pMeta + "]");
+    }
+    // Back off hard when IA is throttling playlist fetches (403/429/503):
+    // hammering every few seconds only extends the throttle.
+    const throttled = /^HTTP (403|429|503)/.test(pDl) && /^HTTP (403|429|503)/.test(pPl);
+    await new Promise((res) => setTimeout(res, throttled ? 15000 : 5000));
+  }
+  const waited = Math.round((Date.now() - t0) / 1000);
+  if (!seen) console.log("  WARNING: first chunk " + (name || "") + " still not visible at the player URL after " + waited + "s — announcing anyway (IA serving lag; the workflow point job re-PATCHes at the end)");
+  try {
+    const pr = await fetch(ANNOUNCE_FIREBASE + "/channels/" + encodeURIComponent(ANNOUNCE_CHANNEL) + "/hls.json", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: LIVE_URL, startAt, expiresAt }),
+    });
+    console.log((seen ? "live ready in players: " : "live announce (chunk not yet visible): ") + LIVE_URL + " (Firebase hls HTTP " + pr.status + " after " + waited + "s" + (seenVia ? ", chunk visible via " + seenVia : "") + ")");
+  } catch (e) {
+    console.log("live announce PATCH failed (" + e.message + ") — streaming anyway: " + LIVE_URL);
+  }
+}
+async function publishLivePlaylist(final) {
+  await putLiveRetry(LIVE_PREFIX + "/index.m3u8", buildLivePlaylist(final), "application/vnd.apple.mpegurl");
+  if (!final && liveEntries.length) {
+    if (LIVE_ARCHIVE) void discoverLiveDirect(); // discover direct host early for probing
+    noteLiveVisible(liveEntries[liveEntries.length - 1].name);
+    if (liveEntries.length >= LIVE_BUFFER_CHUNKS) void announceLiveReady();
+  }
+}
+function logAnnounceArmed() {
+  if (ANNOUNCE_FIREBASE && ANNOUNCE_CHANNEL) {
+    console.log("live announce armed: will PATCH Firebase once ~" + LIVE_BUFFER_CHUNKS + " chunks are verifiably being served (watch for the 'live ready in players:' line, then open VLC/watch)");
+  } else {
+    console.log("live announce NOT armed (renderer was not given --firebase/--channel-id): no 'live ready' line will print from this leg — your repo-root render-all-channels.mjs is an older version; replace it with the latest attached one (the workflow point job still PATCHes Firebase when the leg finishes)");
+  }
+}
+async function checkLiveBase() {
+  if (LIVE_ARCHIVE) {
+    if (DRY) return;
+    if (!process.env.IA_ACCESS_KEY || !process.env.IA_SECRET_KEY) {
+      fail("Set IA_ACCESS_KEY and IA_SECRET_KEY env vars (GitHub secrets) for --live-archive");
+    }
+    console.log("live archive: " + LIVE_URL);
+    logAnnounceArmed();
+    return;
+  }
+  if (!LIVE || DRY) return;
+  let res;
+  try { res = await fetch(LIVE + "/"); }
+  catch (e) { fail("cannot reach live upload base " + LIVE + " (" + e.message + ") — check --live-upload / HLS_WORKER_URL"); }
+  if (!res.ok) fail("live upload base " + LIVE + " answered HTTP " + res.status);
+  console.log("live upload: " + LIVE_URL);
+  logAnnounceArmed();
+}
+function parseProgPlaylist(file) {
+  const out = [];
+  let pending = null;
+  for (const line of String(fs.readFileSync(file, "utf8")).split("\n")) {
+    const t = line.trim();
+    const m = t.match(/^#EXTINF:([\d.]+)/);
+    if (m) pending = Number(m[1]);
+    else if (t && !t.startsWith("#") && /\.ts$/i.test(t)) { out.push({ name: path.basename(t), duration: pending || SEG_SEC }); pending = null; }
   }
   return out;
 }
-
-export function buildChannelManifest(rec, opts) {
-  const o = opts || {};
-  const startAt = Number(o.startAt) || 0;
-  const windowEnd = startAt + (Number(o.durationSec) || 3600) * 1000;
-  const maxHeight = Math.max(144, Number(o.maxHeight) || 720);
-  const aspectW = parseFloat(rec.channelAspectW) || 16;
-  const aspectH = parseFloat(rec.channelAspectH) || 9;
-  const aspect = aspectW / aspectH;
-  const H = Math.max(72, Math.min(maxHeight, Math.round(Number(rec.channelQualityH) || 1080)));
-  const W = Math.max(160, Math.round(H * aspect / 2) * 2);
-  const library = fbList(rec.library);
-  const libById = new Map();
-  for (const v of library) if (v && v.id != null) libById.set(Number(v.id), v);
-  const fillerPresets = fbList(rec.fillerPresets).filter((p) => p && typeof p === "object");
-  const tz = validTimezoneName(rec.channelTimezone || "UTC");
-  const bugs = fbList(rec.screenbugs).filter((b) => b && typeof b === "object" && b.imageUrl);
-  const globalBugs = bugs.filter((b) => !b.scope || b.scope === "global");
-  const notes = { manualClips: 0, autoClips: 0, burnableClips: 0, unburnableClips: 0, autoSchedules: fbList(rec.autoSchedules).length, gaps: 0 };
-
-  function bugsFor(item, total) {
-    const picked = [];
-    const seen = new Set();
-    const push = (b) => { if (b && !seen.has(b.id)) { seen.add(b.id); picked.push(b); } };
-    if (!item || item.hideGlobalBugs !== true) globalBugs.forEach(push);
-    const ids = (item && Array.isArray(item.screenbugIds)) ? item.screenbugIds.map(Number) : [];
-    for (const b of bugs) if (ids.includes(Number(b.id))) push(b);
-    return picked.map((b) => {
-      const win = bugWindow(b, total);
-      const pos = bugXY(b, Number(b.sizeInput) || 8, aspect);
-      return { src: String(b.imageUrl), x: pos.x, y: pos.y, w: pos.w, opacity: b.opacity == null ? 100 : Number(b.opacity), from: win.from, to: win.to >= total ? null : win.to };
-    });
-  }
-
-  function findPadFb(exclude) {
-    const isB = (v) => String(v.title || "").toLowerCase().includes("bumper") || String(v.title || "").toLowerCase().includes("fallback");
-    for (const v of library) {
-      if (!v || v.type === "folder") continue;
-      if (!isB(v)) continue;
-      if (exclude && exclude.has(Number(v.id))) continue;
-      if (hmsToSeconds(v.durationString) > 0) return v;
-    }
-    for (const v of library) {
-      if (!v || v.type === "folder") continue;
-      if (!isB(v)) continue;
-      return v;
-    }
-    return null;
-  }
-  function expandFillerToDurationAuto(preset, targetSecs, seedNum) {
-    const pool = fbList(preset && preset.videoIds).map((id) => libById.get(Number(id))).filter((v) => v && v.type !== "folder");
-    if (!pool.length || !(targetSecs > 0)) return [];
-    const allowDup = preset.allowDuplicates !== false;
-    const padBehavior = preset.padBehavior || "pad";
-    const ordered = seededShuffle(pool, (seedNum == null ? 1 : seedNum) >>> 0);
-    const out = [];
-    let acc = 0;
-    if (padBehavior === "fill") {
-      if (allowDup) {
-        let idx = 0, guard = 0;
-        while (acc < targetSecs && guard < 500) {
-          guard++;
-          const v = ordered[idx % ordered.length]; idx++;
-          const d = hmsToSeconds(v.durationString);
-          if (!(d > 0)) continue;
-          const rem = targetSecs - acc;
-          if (d > rem) {
-            if (out.length === 0) { out.push({ ...v }); acc += d; }
-            else {
-              let anyFits = false;
-              for (const cand of ordered) { const cd = hmsToSeconds(cand.durationString); if (cd > 0 && cd <= rem) { anyFits = true; break; } }
-              if (!anyFits) break;
-            }
-            continue;
-          }
-          out.push({ ...v }); acc += d;
-        }
-      } else {
-        for (let k = 0; k < ordered.length && acc < targetSecs; k++) {
-          const v = ordered[k];
-          const d = hmsToSeconds(v.durationString);
-          if (!(d > 0)) continue;
-          if (d <= (targetSecs - acc)) { out.push({ ...v }); acc += d; }
-        }
-        if (out.length === 0 && ordered.length) {
-          let shortest = ordered[0], sd = hmsToSeconds(ordered[0].durationString) || Infinity;
-          for (const cand of ordered) { const cd = hmsToSeconds(cand.durationString); if (cd > 0 && cd < sd) { sd = cd; shortest = cand; } }
-          if (shortest) out.push({ ...shortest });
-        }
-      }
-      return out;
-    }
-    if (allowDup) {
-      let i = 0, guard = 0;
-      while (acc < targetSecs && guard < 500) {
-        guard++;
-        const v = ordered[i % ordered.length]; i++;
-        const d = hmsToSeconds(v.durationString);
-        if (!(d > 0)) continue;
-        const rem = targetSecs - acc;
-        if (d > rem) {
-          let anyFits = false;
-          for (const cand of ordered) { const cd = hmsToSeconds(cand.durationString); if (cd > 0 && cd <= rem) { anyFits = true; break; } }
-          if (!anyFits) break;
-          continue;
-        }
-        out.push({ ...v }); acc += d;
-      }
-    } else {
-      for (let k = 0; k < ordered.length && acc < targetSecs; k++) {
-        const v = ordered[k];
-        const d = hmsToSeconds(v.durationString);
-        if (!(d > 0)) continue;
-        if (d <= (targetSecs - acc)) { out.push({ ...v }); acc += d; }
-      }
-    }
-    if (acc < targetSecs) {
-      const rem = targetSecs - acc;
-      if (rem > 0) {
-        const fb = findPadFb(allowDup ? null : new Set(out.map((c) => Number(c.id))));
-        if (fb) out.push({ ...fb, durationString: secondsToHMS(rem) });
-      }
-    }
-    return out;
-  }
-  function expandAutoFillerPresetAuto(preset, anchorMs, seedNum) {
-    if (!preset || !Array.isArray(preset.videoIds) || !preset.videoIds.length) return [];
-    const pool = preset.videoIds.map((id) => libById.get(Number(id))).filter((v) => v && v.type !== "folder");
-    if (!pool.length) return [];
-    const allowDup = preset.allowDuplicates !== false;
-    const padBehavior = preset.padBehavior || "pad";
-    const pBugs = fbList(preset.screenbugIds).map(Number).filter(isFinite);
-    const pHide = preset.hideGlobalBugs === true;
-    const tag = (c) => { c.screenbugIds = pBugs.slice(); c.hideGlobalBugs = pHide; return c; };
-    const ordered = seededShuffle(pool, (seedNum == null ? 1 : seedNum) >>> 0);
-    const mode = preset.durationMode || "fixed";
-    if (mode === "count") {
-      const n = Math.max(1, parseInt(preset.countVal, 10) || 1);
-      const out = [];
-      const limit = allowDup ? n : Math.min(n, ordered.length);
-      for (let i = 0; i < limit; i++) {
-        const v = allowDup ? ordered[i % ordered.length] : ordered[i];
-        out.push(tag({ ...v, title: "[FILLER] " + (v.title || "Filler") }));
-      }
-      return out;
-    }
-    let target = 0;
-    if (mode === "fixed") {
-      target = hmsToSeconds(preset.fixedVal || "02:00");
-    } else if (mode === "pad") {
-      const iv = (parseInt(preset.padVal, 10) || 5) * 60;
-      if (!(iv > 0)) return [];
-      const { minute, second } = zonedMinuteSecond(anchorMs, tz);
-      const tsph = minute * 60 + second;
-      const r = tsph % iv;
-      target = r > 0 ? iv - r : iv;
-    }
-    if (!(target > 0)) return [];
-    const mkClip = (v, ds) => tag({ ...v, title: "[FILLER] " + (v.title || "Filler"), durationString: ds || v.durationString });
-    const out = [];
-    let acc = 0;
-    if (padBehavior === "fill") {
-      if (allowDup) {
-        let idx = 0, guard = 0;
-        while (acc < target && guard < 500) {
-          guard++;
-          const v = ordered[idx % ordered.length]; idx++;
-          const d = hmsToSeconds(v.durationString);
-          if (!(d > 0)) continue;
-          const rem = target - acc;
-          if (d > rem) {
-            if (out.length === 0) { out.push(mkClip(v)); acc += d; }
-            else {
-              let anyFits = false;
-              for (const cand of ordered) { const cd = hmsToSeconds(cand.durationString); if (cd > 0 && cd <= rem) { anyFits = true; break; } }
-              if (!anyFits) break;
-            }
-            continue;
-          }
-          out.push(mkClip(v)); acc += d;
-        }
-      } else {
-        for (let k = 0; k < ordered.length && acc < target; k++) {
-          const v = ordered[k];
-          const d = hmsToSeconds(v.durationString);
-          if (!(d > 0)) continue;
-          const rem = target - acc;
-          if (d <= rem) { out.push(mkClip(v)); acc += d; }
-        }
-        if (out.length === 0) {
-          let shortest = ordered[0], sd = hmsToSeconds(ordered[0].durationString) || Infinity;
-          for (const cand of ordered) { const cd = hmsToSeconds(cand.durationString); if (cd > 0 && cd < sd) { sd = cd; shortest = cand; } }
-          if (shortest) out.push(mkClip(shortest));
-        }
-      }
-      return out;
-    }
-    if (allowDup) {
-      let i = 0, guard = 0;
-      while (acc < target && guard < 500) {
-        guard++;
-        const v = ordered[i % ordered.length]; i++;
-        const d = hmsToSeconds(v.durationString);
-        if (!(d > 0)) continue;
-        const rem = target - acc;
-        if (d > rem) {
-          let anyFits = false;
-          for (const cand of ordered) { const cd = hmsToSeconds(cand.durationString); if (cd > 0 && cd <= rem) { anyFits = true; break; } }
-          if (!anyFits) break;
-          continue;
-        }
-        out.push(tag({ ...v, title: "[FILLER] " + (v.title || "Filler") })); acc += d;
-      }
-    } else {
-      for (let k = 0; k < ordered.length && acc < target; k++) {
-        const v = ordered[k];
-        const d = hmsToSeconds(v.durationString);
-        if (!(d > 0)) continue;
-        const rem = target - acc;
-        if (d <= rem) { out.push(tag({ ...v, title: "[FILLER] " + (v.title || "Filler") })); acc += d; }
-      }
-    }
-    if (acc < target) {
-      const rem = target - acc;
-      if (rem > 0) {
-        const fb = findPadFb(allowDup ? null : new Set(out.map((c) => Number(c.id))));
-        if (fb) out.push(tag({ ...fb, title: "[FILLER] " + (fb.title || "Filler"), durationString: secondsToHMS(rem) }));
-      }
-    }
-    return out;
-  }
-  function aggregateFillerBugsAuto(clips) {
-    const ids = [];
-    let hide = true, any = false;
-    for (const c of clips || []) {
-      if (!c) continue;
-      any = true;
-      if (c.hideGlobalBugs !== true) hide = false;
-      for (const id0 of (Array.isArray(c.screenbugIds) ? c.screenbugIds : [])) {
-        const id = Number(id0);
-        if (isFinite(id) && !ids.includes(id)) ids.push(id);
-      }
-    }
-    return { screenbugIds: ids, hideGlobalBugs: any && hide };
-  }
-  function autoItemFillerClipsAuto(a, entryIdx, dayStr, anchorMs, which, videoIdx) {
-    const entries = fbList(a.items);
-    const e = entries[entryIdx];
-    if (!e) return [];
-    const ids = fbList(e.fillerIds);
-    if (!ids.length) return [];
-    const out = [];
-    let anchor = anchorMs;
-    for (const pid of ids) {
-      const preset = fillerPresets.find((p) => Number(p.id) === Number(pid));
-      if (!preset || !Array.isArray(preset.videoIds) || !preset.videoIds.length) continue;
-      const isPost = (preset.type || "pre-roll") === "post-roll";
-      if ((which === "post") !== isPost) continue;
-      const seed = hashSeedString(String(a.id) + ":" + String(dayStr) + ":" + entryIdx + ":" + which + ":" + String(preset.id) + (videoIdx != null ? ":v" + videoIdx : ""));
-      const clips = expandAutoFillerPresetAuto(preset, anchor, seed);
-      for (const c of clips) { out.push(c); anchor += hmsToSeconds(c.durationString) * 1000; }
-    }
-    return out;
-  }
-  function autoEntryContentAuto(a, entryIdx, dayStr, fillTargetSecs) {
-    const entries = fbList(a.items);
-    const e = entries[entryIdx];
-    if (!e) return null;
-    const lib = libById.get(Number(e.libId));
-    if (!lib) return null;
-    const seed = hashSeedString(String(a.id) + ":" + String(dayStr) + ":" + entryIdx);
-    if (e.kind !== "folder") {
-      let vDur = hmsToSeconds(lib.durationString);
-      if (lib.srcStart != null && lib.srcEnd != null && isFinite(lib.srcStart) && lib.srcEnd > lib.srcStart) vDur = lib.srcEnd - lib.srcStart;
-      return { kind: "video", libId: lib.id, title: lib.title, durSecs: vDur, playlist: null, guide: e.guideMode || "normal", id: lib.id, platform: lib.platform, src: lib.src, srcStart: lib.srcStart, srcEnd: lib.srcEnd };
-    }
-    let mode = e.playMode || "count", dur = e.playDuration || "30:00";
-    if (mode === "fill") { mode = "flood"; dur = secondsToHMS(Math.max(60, fillTargetSecs || hmsToSeconds(e.playDuration || "30:00") || 1800)); }
-    const pl = expandFolderToPlaylistAuto(lib, mode, e.playCount || 1, dur, e.order === "chronological" ? "chronological" : "random", e.startVideoId, seed, library);
-    if (!pl.length) return null;
-    return { kind: "folder", libId: lib.id, title: lib.title, durSecs: pl.reduce((s, i) => s + hmsToSeconds(i.durationString), 0), playlist: pl, guide: e.guideMode || "normal" };
-  }
-  function buildAutoDayTimelineAuto(a, dayStr) {
-    const dayStartMs = zonedWallClockToUtcMs(dayStr + "T00:00", tz);
-    if (dayStartMs == null) return null;
-    const dayEndMs = dayStartMs + 86400000;
-    const entries = fbList(a.items);
-    const anchors = [];
-    entries.forEach((e, i) => {
-      if (e && e.startType === "fixed" && e.startTime) {
-        const ms = zonedWallClockToUtcMs(dayStr + "T" + e.startTime, tz);
-        if (ms != null) anchors.push({ idx: i, ms });
-      }
-    });
-    anchors.sort((x, y) => x.ms - y.ms || x.idx - y.idx);
-    const nextAnchorAfter = (ms) => { for (const an of anchors) { if (an.ms > ms) return an.ms; } return null; };
-    const schedPreset = fillerPresets.find((p) => Number(p.id) === Number(a.fillerPresetId)) || null;
-    const blocks = [];
-    function pushBlock(entryIdx, startMs, endMs, kind, payload) {
-      if (!(endMs > startMs)) return null;
-      const b = { entryIdx, startMs, endMs, kind, ...(payload || {}) };
-      blocks.push(b);
-      return b;
-    }
-    function emitFillerBlock(entryIdx, startMs, clips) {
-      const secs = clips.reduce((t, c) => t + hmsToSeconds(c.durationString), 0);
-      if (!(secs > 0)) return startMs;
-      const agg = aggregateFillerBugsAuto(clips);
-      pushBlock(entryIdx, startMs, startMs + secs * 1000, "filler", {
-        title: clips.map((c) => String(c.title || "").replace(/^\[FILLER\] /, "")).join(" + ") || "Filler",
-        playlist: clips,
-        screenbugIds: agg.screenbugIds,
-        hideGlobalBugs: agg.hideGlobalBugs,
-      });
-      return startMs + secs * 1000;
-    }
-    function trimLastBlockTo(ms) {
-      const prev = blocks[blocks.length - 1];
-      if (!prev) return;
-      if (ms > prev.startMs) prev.endMs = ms;
-      else blocks.pop();
-      while (blocks.length && blocks[blocks.length - 1].endMs <= blocks[blocks.length - 1].startMs) blocks.pop();
-    }
-    function entryBugs(e) {
-      return { screenbugIds: fbList(e.screenbugIds).map(Number).filter(isFinite), hideGlobalBugs: e.hideGlobalBugs === true };
-    }
-    function emitEntry(entryIdx, desiredStart, isFixed) {
-      const e = entries[entryIdx];
-      if (!e) return desiredStart;
-      const limit = nextAnchorAfter(desiredStart);
-      const isFloodEnt = e.startType === "flood" || e.playMode === "fill";
-      const everyFolder = e.fillerMode === "every" && e.kind === "folder";
-      let cursor = desiredStart;
-      if (!everyFolder) {
-        const pre = autoItemFillerClipsAuto(a, entryIdx, dayStr, cursor, "pre", null);
-        if (pre.length) cursor = emitFillerBlock(-1, cursor, pre);
-        if (limit != null && cursor >= limit) return cursor;
-      }
-      let fillTarget = null;
-      if (isFloodEnt) fillTarget = limit != null ? Math.max(0, (limit - cursor) / 1000) : (hmsToSeconds(e.playDuration || "30:00") || 1800);
-      else if (isFixed) fillTarget = limit != null ? Math.max(0, (limit - cursor) / 1000) : null;
-      const c = autoEntryContentAuto(a, entryIdx, dayStr, fillTarget);
-      if (!c) return cursor;
-      const eb = entryBugs(e);
-      if (c.playlist && c.playlist.length) {
-        for (let vi = 0; vi < c.playlist.length; vi++) {
-          const v = c.playlist[vi];
-          if (everyFolder) {
-            const preV = autoItemFillerClipsAuto(a, entryIdx, dayStr, cursor, "pre", vi);
-            if (preV.length) cursor = emitFillerBlock(-1, cursor, preV);
-            if (limit != null && cursor >= limit) break;
-          }
-          const vd = hmsToSeconds(v.durationString);
-          if (!(vd > 0)) continue;
-          let vend = cursor + vd * 1000;
-          if (limit != null && vend > limit) vend = limit;
-          pushBlock(entryIdx, cursor, vend, "video", { title: v.title || c.title, guide: c.guide, id: v.id, platform: v.platform, src: v.src, srcStart: v.srcStart, srcEnd: v.srcEnd, ...eb });
-          cursor = vend;
-          if (limit != null && cursor >= limit) break;
-          if (everyFolder) {
-            let postV = autoItemFillerClipsAuto(a, entryIdx, dayStr, cursor, "post", vi);
-            if (limit != null) postV = trimClipsToSecsAuto(postV, (limit - cursor) / 1000);
-            if (postV.length) cursor = emitFillerBlock(-1, cursor, postV);
-            if (limit != null && cursor >= limit) break;
-          }
-        }
-      } else {
-        let vend = cursor + c.durSecs * 1000;
-        if (limit != null && (isFloodEnt || e.playMode === "fill") && vend > limit) vend = limit;
-        pushBlock(entryIdx, cursor, vend, c.kind, { title: c.title, playlist: null, guide: c.guide, id: c.id, platform: c.platform, src: c.src, srcStart: c.srcStart, srcEnd: c.srcEnd, ...eb });
-        cursor = vend;
-      }
-      if (!everyFolder) {
-        let post = autoItemFillerClipsAuto(a, entryIdx, dayStr, cursor, "post", null);
-        if (limit != null) post = trimClipsToSecsAuto(post, (limit - cursor) / 1000);
-        if (post.length) cursor = emitFillerBlock(-1, cursor, post);
-      }
-      return cursor;
-    }
-    let cursor = dayStartMs;
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
-      if (!e) continue;
-      if (e.startType === "fixed" && e.startTime) {
-        const startMs = zonedWallClockToUtcMs(dayStr + "T" + e.startTime, tz);
-        if (startMs == null) continue;
-        if (startMs < cursor) {
-          trimLastBlockTo(startMs);
-          cursor = startMs;
-        } else if (startMs > cursor) {
-          if (schedPreset) {
-            const fpl = expandFillerToDurationAuto(schedPreset, (startMs - cursor) / 1000, hashSeedString(String(a.id) + ":" + dayStr + ":gap:" + i));
-            if (fpl.length) {
-              const fsecs = fpl.reduce((s, v) => s + hmsToSeconds(v.durationString), 0);
-              pushBlock(-1, cursor, cursor + fsecs * 1000, "filler", { title: schedPreset.name || "Filler", playlist: fpl, screenbugIds: fbList(schedPreset.screenbugIds).map(Number).filter(isFinite), hideGlobalBugs: schedPreset.hideGlobalBugs === true });
-              cursor += fsecs * 1000;
-              if (cursor < startMs) cursor = startMs;
-            } else cursor = startMs;
-          } else cursor = startMs;
-        }
-        cursor = emitEntry(i, startMs, true);
-      } else {
-        cursor = emitEntry(i, cursor, false);
-      }
-    }
-    return { dayStartMs, dayEndMs, blocks, hasFixed: anchors.length > 0 };
-  }
-  function blocksToClipsAuto(tl) {
-    const out = [];
-    for (const b of tl.blocks) {
-      const total = (b.endMs - b.startMs) / 1000;
-      if (Array.isArray(b.playlist) && b.playlist.length) {
-        let cur = b.startMs;
-        for (const v of b.playlist) {
-          const d = hmsToSeconds(v && v.durationString);
-          if (!(d > 0)) continue;
-          const ca0 = Math.max(cur, tl.dayStartMs), ca1 = Math.min(cur + d * 1000, tl.dayEndMs);
-          cur += d * 1000;
-          if (ca1 - ca0 < 1500) continue;
-          out.push({
-            a0: ca0, a1: ca1, platform: v.platform, src: v.src, srcStart: v.srcStart,
-            title: v.title || b.title || "Programme",
-            item: {
-              screenbugIds: Array.isArray(v.screenbugIds) ? v.screenbugIds.slice() : (b.screenbugIds || []),
-              hideGlobalBugs: (v.hideGlobalBugs != null ? v.hideGlobalBugs : b.hideGlobalBugs) === true,
-            },
-            itemTotal: total,
-          });
-        }
-      } else {
-        const a0 = Math.max(b.startMs, tl.dayStartMs), a1 = Math.min(b.endMs, tl.dayEndMs);
-        if (a1 - a0 < 1500) continue;
-        out.push({
-          a0, a1, platform: b.platform, src: b.src, srcStart: b.srcStart, title: b.title || "Programme",
-          item: { screenbugIds: b.screenbugIds || [], hideGlobalBugs: b.hideGlobalBugs === true },
-          itemTotal: total,
-        });
-      }
-    }
-    return out;
-  }
-  function autoDayClipsAuto(a, dayStr) {
-    const tl = buildAutoDayTimelineAuto(a, dayStr);
-    if (!tl || !tl.blocks.length) return [];
-    const out = blocksToClipsAuto(tl);
-    const lastEnd = tl.blocks[tl.blocks.length - 1].endMs;
-    const totalMs = lastEnd - tl.dayStartMs;
-    if (!(totalMs > 0)) return out;
-    const shifted = (deltaMs) => blocksToClipsAuto({
-      dayStartMs: tl.dayStartMs, dayEndMs: tl.dayEndMs,
-      blocks: tl.blocks.map((b) => ({ ...b, startMs: b.startMs + deltaMs, endMs: b.endMs + deltaMs })),
-    });
-    if (a.tailMode === "repeat") {
-      if (!tl.hasFixed) {
-        for (let k = 1, guard = 0; guard < 10000; k++, guard++) {
-          const delta = k * totalMs;
-          if (tl.dayStartMs + delta >= tl.dayEndMs) break;
-          out.push(...shifted(delta));
-        }
-      } else {
-        const baseDelta = lastEnd - tl.dayStartMs;
-        for (let k = 0, guard = 0; guard < 10000; k++, guard++) {
-          const delta = baseDelta + k * totalMs;
-          if (tl.dayStartMs + delta >= tl.dayEndMs) break;
-          out.push(...shifted(delta));
-        }
-      }
-    } else if (a.tailMode === "filler") {
-      const preset = fillerPresets.find((p) => Number(p.id) === Number(a.fillerPresetId));
-      if (preset) {
-        const pool = fbList(preset.videoIds).map((id) => libById.get(Number(id))).filter((v) => v && v.type !== "folder");
-        const ordered = seededShuffle(pool, hashSeedString("fillloop:" + String(a.id) + ":" + dayStr + ":tail"));
-        let cur = lastEnd;
-        let passes = 0;
-        while (cur < tl.dayEndMs && ordered.length && passes++ < 5000) {
-          let progressed = false;
-          for (const v of ordered) {
-            const d = hmsToSeconds(v.durationString);
-            if (!(d > 0)) continue;
-            progressed = true;
-            const a1 = Math.min(cur + d * 1000, tl.dayEndMs);
-            if (a1 - cur >= 1500) {
-              out.push({
-                a0: cur, a1, platform: v.platform, src: v.src, srcStart: v.srcStart,
-                title: "[FILLER] " + (v.title || preset.name || "Filler"),
-                item: { screenbugIds: fbList(preset.screenbugIds).map(Number).filter(isFinite), hideGlobalBugs: preset.hideGlobalBugs === true },
-                itemTotal: d,
-              });
-            }
-            cur += d * 1000;
-            if (cur >= tl.dayEndMs) break;
-          }
-          if (!progressed) break;
-        }
-      }
-    }
-    return out;
-  }
-
-  // Flatten manual slots into clips [{a0,a1,seg fields..., item}]
-  const clips = [];
-  const schedule = fbList(rec.schedule)
-    .map((it) => ({ it, t0: Number(it && it.airtimeTimestamp) || 0, dur: hmsToSeconds(it && it.durationString) }))
-    .filter((x) => x.it && x.t0 > 0 && x.dur > 0)
-    .sort((a, b) => a.t0 - b.t0);
-  for (const { it, t0, dur } of schedule) {
-    const t1 = t0 + dur * 1000;
-    if (it.type === "folder" || (it.type !== "video" && Array.isArray(it.expandedPlaylist))) {
-      let pl = fbList(it.expandedPlaylist);
-      if (!pl.length) {
-        const folder = libById.get(Number(it.libId != null ? it.libId : it.folderId));
-        if (folder) pl = allFolderVideos(library, folder.id);
-      }
-      let cum = 0;
-      for (const c of pl) {
-        const cd = hmsToSeconds(c && c.durationString);
-        if (!(cd > 0)) continue;
-        clips.push({ a0: t0 + cum * 1000, a1: t0 + (cum + cd) * 1000, platform: c.platform, src: c.src, srcStart: c.srcStart, title: c.title || it.title || "Folder clip", item: it, itemTotal: dur });
-        cum += cd;
-      }
-      if (!pl.length) clips.push({ a0: t0, a1: t1, platform: it.platform, src: it.src, title: it.title || "Folder", item: it, itemTotal: dur });
-    } else {
-      clips.push({ a0: t0, a1: t1, platform: it.platform, src: it.src, srcStart: it.srcStart, title: it.title || "Programme", item: it, itemTotal: dur });
-    }
-  }
-  clips.sort((a, b) => a.a0 - b.a0);
-  notes.manualClips = clips.length;
-
-  // Automated schedules: expand each matching channel-timezone day that can
-  // intersect the window (a few days back covers spill/tail loops), then
-  // merge with manual priority — manual slots win outright, and among
-  // overlapping automated clips the later-starting one wins (the watch
-  // engine picks the session block with the latest block start).
-  const autoRaw = [];
-  for (const aRaw of fbList(rec.autoSchedules)) {
-    const a = migrateAutoScheduleLocal(aRaw);
-    if (!a || typeof a !== "object" || a.enabled === false) continue;
-    const aItems = fbList(a.items);
-    if (!aItems.length) continue;
-    a.items = aItems;
-    let dayStr = formatDateInZoneMs(startAt - 3 * 86400000, tz);
-    // Day-expansion cost is linear in window length × auto schedules ×
-    // channels, all inside prep. Cap at 45 days: no leg can render more than
-    // ~a day of content inside the 330-min limit anyway, and an absurd
-    // WINDOW_HOURS must not hang prep for hours. Flagged in notes.
-    const guardMaxRaw = Math.ceil((windowEnd - (startAt - 3 * 86400000)) / 86400000) + 3;
-    const guardMax = Math.min(guardMaxRaw, 45);
-    if (guardMaxRaw > guardMax) notes.autoDaysTruncated = (notes.autoDaysTruncated || 0) + 1;
-    for (let gi = 0; gi < guardMax; gi++) {
-      const ds = zonedWallClockToUtcMs(dayStr + "T00:00", tz);
-      if (ds == null || ds > windowEnd) break;
-      if (autoScheduleMatchesDay(a, dayStr)) {
-        for (const c of autoDayClipsAuto(a, dayStr)) autoRaw.push(c);
-      }
-      dayStr = addDaysToDayStr(dayStr, 1);
-    }
-  }
-  function subtractSpansAuto(a0, a1, spans) {
-    let pieces = [[a0, a1]];
-    for (const [s, e] of spans) {
-      const out = [];
-      for (const [p0, p1] of pieces) {
-        if (e <= p0 || s >= p1) { out.push([p0, p1]); continue; }
-        if (s > p0) out.push([p0, s]);
-        if (e < p1) out.push([e, p1]);
-      }
-      pieces = out;
-      if (!pieces.length) break;
-    }
-    return pieces.filter((p) => p[1] - p[0] >= 1500);
-  }
-  const manualSpans = clips.map((c) => [c.a0, c.a1]);
-  const claimedSpans = [];
-  const autoPieces = [];
-  const orderedAuto = autoRaw.filter((c) => c.a1 > startAt && c.a0 < windowEnd).sort((x, y) => y.a0 - x.a0);
-  for (const c of orderedAuto) {
-    const pieces = subtractSpansAuto(c.a0, c.a1, [...manualSpans, ...claimedSpans]);
-    for (const [p0, p1] of pieces) {
-      autoPieces.push({ ...c, pa0: p0, pa1: p1 });
-      claimedSpans.push([p0, p1]);
-    }
-  }
-  for (const p of autoPieces) clips.push(p);
-  notes.autoClips = autoPieces.length;
-  clips.sort((a, b) => ((a.pa0 != null ? a.pa0 : a.a0) - (b.pa0 != null ? b.pa0 : b.a0)));
-
-  const segments = [];
-  function addGap(a0, a1) {
-    if (a1 - a0 < 1500) return;
-    notes.gaps++;
-    const b = rec.bumperAsset && typeof rec.bumperAsset === "object" ? rec.bumperAsset : {};
-    const src = directSrc(b.platform, b.src);
-    const base = { at: (a0 - startAt) / 1000, duration: (a1 - a0) / 1000, title: "Off air", bugs: bugsFor(null, (a1 - a0) / 1000) };
-    if (src) { base.src = src; base.loop = true; base.title = "Bumper"; notes.burnableClips++; }
-    else base.color = "#0b0b0b";
-    segments.push(base);
-  }
-  function addClip(c) {
-    const a0 = Math.max(c.pa0 != null ? c.pa0 : c.a0, startAt), a1 = Math.min(c.pa1 != null ? c.pa1 : c.a1, windowEnd);
-    if (a1 - a0 < 1500) return;
-    const into = (a0 - c.a0) / 1000;
-    const dur = (a1 - a0) / 1000;
-    const seg = { at: (a0 - startAt) / 1000, duration: dur, title: String(c.title || ""), bugs: bugsFor(c.item, (c.a1 - c.a0) / 1000) };
-    // bug windows are relative to the whole slot; shift them into this clip
-    if (into > 0) seg.bugs = seg.bugs.map((bg) => ({ ...bg, from: Math.max(0, bg.from - into), to: bg.to == null ? null : Math.max(0, bg.to - into) }));
-    const src = directSrc(c.platform, c.src);
-    if (src) {
-      seg.src = src;
-      const ss = (Number(c.srcStart) || 0) + into;
-      if (ss > 0) seg.srcStart = ss;
-      notes.burnableClips++;
-    } else {
-      seg.color = "#111418";
-      if (c.src) notes.unburnableClips++;
-    }
-    segments.push(seg);
-  }
-  let cursor = startAt;
-  for (const c of clips) {
-    const effA0 = c.pa0 != null ? c.pa0 : c.a0, effA1 = c.pa1 != null ? c.pa1 : c.a1;
-    if (effA1 <= cursor) continue;
-    if (effA0 > cursor) addGap(cursor, Math.min(effA0, windowEnd));
-    if (effA1 > cursor) { addClip(c); cursor = Math.max(cursor, effA1); }
-    if (cursor >= windowEnd) break;
-  }
-  if (cursor < windowEnd) addGap(cursor, windowEnd);
-
-  let ticker = null;
-  const tk = rec.ticker && typeof rec.ticker === "object" ? rec.ticker : null;
-  if (tk && tk.enabled && String(tk.messages || "").trim()) {
-    ticker = {
-      text: String(tk.messages).split(/\r?\n/).map((s) => s.trim()).filter(Boolean).join("   "),
-      speedPxPerSec: Math.max(20, Math.round((Number(tk.speed) || 120) * (H / 540))),
-      fontSize: Math.max(10, Math.round(H * (Number(tk.height) || 9) / 100 * 0.6)),
-      color: tk.color || "white",
-      position: tk.position === "top" ? "top" : "bottom",
-    };
-  }
-  let clock = null;
-  const ck = rec.digitalClock && typeof rec.digitalClock === "object" ? rec.digitalClock : null;
-  if (ck && ck.enabled) {
-    const pos = String(ck.position || "bottom-right");
-    clock = {
-      enabled: true,
-      timezone: rec.channelTimezone || "UTC",
-      format: "HH:MM",
-      xPct: pos.includes("left") ? 2 + (Number(ck.offsetX) || 0) : pos.includes("center") ? 40 : Math.max(0, 76 - (Number(ck.offsetX) || 0)),
-      yPct: pos.includes("top") ? 4 + (Number(ck.offsetY) || 0) : Math.max(0, 90 - (Number(ck.offsetY) || 0)),
-      fontSize: Math.max(10, Math.round(H * (Number(ck.size) || 6) / 100)),
-      color: ck.color || "white",
-    };
-  }
-
-  const manifest = {
-    title: rec.channelName || "",
-    startAt: new Date(startAt).toISOString(),
-    width: W, height: H, fps: 25,
-    mismatch: ["fit", "fill", "stretch"].includes(rec.channelMismatchBehavior) ? rec.channelMismatchBehavior : "fit",
-    videoBitrate: o.bitrate || (H > 576 ? "2500k" : H > 432 ? "1400k" : "800k"),
-    audioBitrate: "128k", preset: "veryfast",
-    segmentSeconds: Number(o.segmentSeconds) || 6,
-    timezone: rec.channelTimezone || "UTC",
-    ticker, clock, segments,
-  };
-  return { manifest, notes };
-}
-
-// ---------- CLI main ----------
-
-function isMain() {
-  try { return !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
-  catch (e) { return false; }
-}
-
-async function main() {
-  const argv = process.argv.slice(2);
-  const VALUE_FLAGS = new Set(["--firebase", "--out", "--summary", "--hours", "--max-height", "--bitrate", "--segment-seconds", "--start-hour", "--lead-hours", "--only", "--font", "--renderer", "--start-at", "--live-base", "--live-archive", "--tile-hours"]);
-  const opt = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : dflt; };
-  const flag = (n) => argv.includes(n);
-  const firebase = String(opt("--firebase", process.env.FIREBASE_DB_URL || "")).replace(/\/+$/, "");
-  if (!firebase) { console.error("render-all-channels: --firebase <db-url> (or FIREBASE_DB_URL) is required"); process.exit(2); }
-  const outRoot = path.resolve(opt("--out", "hls-all-out"));
-  const summaryPath = path.resolve(opt("--summary", "hls-all-summary.json"));
-  const durationSec = Math.max(60, Math.round(Number(opt("--hours", "1")) * 3600));
-  const startHour = Math.min(23, Math.max(0, Number(opt("--start-hour", "6")) || 0));
-  const leadMs = Math.max(0, Number(opt("--lead-hours", "20")) * 3600 * 1000);
-  const only = String(opt("--only", "")).split(",").map((s) => s.trim()).filter(Boolean);
-  const publicOnly = flag("--public-only");
-  const listOnly = flag("--list-only");
-  const liveBase = String(opt("--live-base", process.env.HLS_WORKER_URL || "")).replace(/\/+$/, "");
-  const liveArchive = String(opt("--live-archive", process.env.HLS_LIVE_ARCHIVE || "")).trim();
-  const renderer = path.resolve(opt("--renderer", path.join(path.dirname(fileURLToPath(import.meta.url)), "render-channel-hls.mjs")));
-  if (!listOnly && !fs.existsSync(renderer)) {
-    console.error("render-all-channels: renderer not found at " + renderer + " — render-channel-hls.mjs must sit in the repo root next to render-all-channels.mjs with exactly that name (prep/list-only passes without it, which is why every Stream leg then fails immediately)");
-    process.exit(1);
-  }
-
-  const now = Date.now();
-  let startAt;
-  const startAtOpt = String(opt("--start-at", "")).trim();
-  if (startAtOpt) {
-    startAt = Date.parse(startAtOpt);
-    if (!isFinite(startAt)) { console.error("render-all-channels: --start-at must be an ISO datetime, e.g. 2026-12-22T06:00:00Z"); process.exit(2); }
-  } else if (Number(opt("--tile-hours", "0")) > 0) {
-    // 24/7 tiling: windows are consecutive epoch-aligned blocks of
-    // --tile-hours (set --hours to the same value). The next run (cron every
-    // tile-hours) announces the following block before it starts airing.
-    startAt = tileStartAt(now, Number(opt("--tile-hours", "0")), leadMs);
-  } else {
-    startAt = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate(), startHour, 0, 0);
-    while (startAt < now + leadMs) startAt += 86400000;
-  }
-  const stamp = new Date(startAt).toISOString().slice(0, 10).replace(/-/g, "");
-  const streamStamp = stamp + "-" + String(Math.floor(startAt / 1000) % 100000);
-  const liveUrlFor = (slug) => liveBase
-    ? liveBase + "/hls/" + slug + "/" + streamStamp + "/index.m3u8"
-    : liveArchive ? "https://archive.org/download/" + slug + "-" + streamStamp + "/index.m3u8" : null;
-  const expiresAt = startAt + durationSec * 1000;
-  console.log("window: " + new Date(startAt).toISOString() + " → " + new Date(expiresAt).toISOString() + " (" + durationSec + "s) stamp " + stamp);
-
-  const fetchTimeout = async (url, ms) => {
-    const c = new AbortController();
-    const t = setTimeout(() => c.abort(), ms);
-    try { return await fetch(url, { signal: c.signal }); } finally { clearTimeout(t); }
-  };
-  const listUrl = firebase + (only.length === 1 ? "/channels/" + encodeURIComponent(only[0]) + ".json" : "/channels.json");
-  console.log("fetching channels from Firebase...");
-  let res = null;
-  for (let attempt = 1; attempt <= 2 && !res; attempt++) {
-    try { res = await fetchTimeout(listUrl, 30000); }
-    catch (e) {
-      console.error("fetch channels attempt " + attempt + " failed (" + e.message + ")");
-      if (attempt === 2) { console.error("render-all-channels: cannot reach Firebase at " + firebase + " — check FIREBASE_DB_URL"); process.exit(1); }
-      await new Promise((r) => setTimeout(r, 5000));
-    }
-  }
-  if (!res.ok) { console.error("render-all-channels: fetch channels failed HTTP " + res.status); process.exit(1); }
-  let data = await res.json();
-  let entries;
-  if (only.length === 1) entries = (data && typeof data === "object") ? [[only[0], data]] : [];
-  else entries = data && typeof data === "object" ? Object.entries(data).sort((a, b) => String(a[0]).localeCompare(String(b[0]))) : [];
-  if (only.length > 1) entries = entries.filter(([id]) => only.includes(id));
-  console.log(entries.length + " channel record(s) fetched");
-  if (liveBase && !listOnly) {
+async function runStreamingSegment(seg, _slateFallback = false) {
+  const label = "segment " + seg._index + ": " + (seg.title || seg.src || "slate") + " (live)";
+  const tmpDir = path.join(workDir, "stream-" + seg._index);
+  const args = buildSegmentArgs(seg, null, tmpDir);
+  console.log("• " + label);
+  if (DRY) { console.log("  ffmpeg " + args.join(" ")); return; }
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const segItems = []; // queued chunks of this segment, in encode order
+  let enqueued = 0, lastWarn = 0;
+  const listChunks = () => {
     try {
-      const hr = await fetchTimeout(liveBase + "/", 15000);
-      if (!hr.ok) { console.error("render-all-channels: live base " + liveBase + " answered HTTP " + hr.status); process.exit(1); }
-      console.log("live base OK: " + liveBase);
+      return fs.readdirSync(tmpDir).filter((n) => /^\d+\.ts$/i.test(n))
+        .sort((a, b) => parseInt(a, 10) - parseInt(b, 10)).map((n) => path.join(tmpDir, n));
+    } catch (e) { return []; }
+  };
+  const enqueueOne = (local, k) => {
+    const item = { local, duration: SEG_SEC, discontinuity: k === 0 && seg._index > 0 };
+    segItems.push(item);
+    enqueueLiveUpload(item);
+    enqueued++;
+  };
+  const pump = () => { // enqueue closed chunks only; uploads drain in background
+    try {
+      const files = listChunks();
+      const complete = Math.max(0, files.length - 1);
+      while (enqueued < complete) enqueueOne(files[enqueued], enqueued);
     } catch (e) {
-      console.error("render-all-channels: cannot reach live base " + liveBase + " (" + e.message + ") — check --live-base / HLS_WORKER_URL");
-      process.exit(1);
+      const now = Date.now();
+      if (now - lastWarn > 15000) { warn("live enqueue retrying (" + e.message + ")"); lastWarn = now; }
     }
-  }
-
-  const manifestDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-hls-manifests-"));
-  const summary = { startAt, expiresAt, stamp, channels: [] };
-  let rendered = 0, failed = 0, skipped = 0;
-
-  for (const [rawId, rec] of entries) {
-    const id = String(rawId);
-    if (!rec || typeof rec !== "object") { skipped++; continue; }
-    if (publicOnly && (rec.isPrivate === true || rec.channelVisibility === "private")) { console.log(id + ": skipped (private)"); skipped++; continue; }
-    console.log(id + ": building manifest...");
-    const { manifest, notes } = buildChannelManifest(rec, {
-      startAt, durationSec,
-      maxHeight: Number(opt("--max-height", "480")),
-      bitrate: opt("--bitrate", null),
-      segmentSeconds: Number(opt("--segment-seconds", "6")),
+  };
+  try { await new Promise((resolve, reject) => {
+    const p = spawn("ffmpeg", args, { stdio: ["ignore", "inherit", "inherit"] });
+    const timer = setInterval(pump, 700);
+    p.on("error", (e) => { clearInterval(timer); reject(new Error("ffmpeg failed to start (" + e.message + ")")); });
+    p.on("close", (code) => {
+      clearInterval(timer);
+      if (code !== 0) return reject(new Error(label + " failed with exit code " + code));
+      try {
+        const files = listChunks();
+        while (enqueued < files.length) enqueueOne(files[enqueued], enqueued);
+        const prog = parseProgPlaylist(path.join(tmpDir, "prog.m3u8"));
+        prog.forEach((pe, k) => {
+          const item = segItems[k];
+          if (item) { item.duration = pe.duration; if (item.entry) item.entry.duration = pe.duration; }
+        });
+        // Do NOT wait for uploads here: the next segment starts encoding now
+        // while the background queue drains. Temp files are removed once
+        // this segment's uploads have drained past this point in the chain.
+        liveUploadChain.then(() => { if (!KEEP_WORK) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {} } });
+        resolve(0);
+      } catch (e) { reject(e); }
     });
-    if (notes.burnableClips === 0) {
-      console.log(id + ": skipped (no burnable direct sources or bumper in window; manualClips=" + notes.manualClips + ", autoClips=" + notes.autoClips + ", autoSchedules=" + notes.autoSchedules + ")");
-      skipped++;
-      continue;
+  }); } catch (e) {
+    // Dead/unreachable source (e.g. bumper URL now 404s): if ffmpeg died
+    // before producing/enqueueing any chunk, substitute a slate for this
+    // segment — same duration, so the timeline stays aligned — instead of
+    // killing the whole channel leg.
+    if (!_slateFallback && seg.src && enqueued === 0) {
+      warn(label + " failed (" + e.message + ") — substituting a slate for this segment and continuing (check the source URL: " + seg.src + ")");
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* start clean */ }
+      await runStreamingSegment({ ...seg, src: null, loop: false, _slateFallback: true });
+      return;
     }
-    const slug = slugSafe(id);
-    if (listOnly) {
-      console.log(id + ": renderable (" + manifest.segments.length + " segment(s), " + notes.burnableClips + " burnable" + (notes.autoDaysTruncated ? ", auto-expansion truncated at 45 days — window too large" : "") + ")");
-      summary.channels.push({ channelId: id, slug, path: slug + "/" + stamp + "/index.m3u8", liveUrl: liveUrlFor(slug), startAt, expiresAt, notes });
-      continue;
-    }
-    const mFile = path.join(manifestDir, slug + ".json");
-    fs.writeFileSync(mFile, JSON.stringify(manifest, null, 2));
-    const cOut = path.join(outRoot, slug, stamp);
-    console.log(id + ": rendering " + manifest.segments.length + " segments (" + notes.burnableClips + " burnable, " + notes.unburnableClips + " unburnable timed slates, " + notes.manualClips + " manual + " + notes.autoClips + " automated clip(s) from " + notes.autoSchedules + " auto schedule(s))");
-    let liveUrl = null;
-    if (liveBase || liveArchive) {
-      liveUrl = liveUrlFor(slug);
-      // Do NOT point Firebase at the URL yet: players that connect before the
-      // first chunk is being served fail permanently. The renderer PATCHes
-      // hls itself (see --firebase/--channel-id below) once the first chunk
-      // is verifiably visible at the announced URL, and logs the ready line.
-      console.log(id + ": will point live HLS at " + liveUrl + " once the first chunk is live");
-    }
-    const rArgs = [renderer, mFile, "--out", cOut, "--start-at", new Date(startAt).toISOString()];
-    const font = opt("--font", null);
-    if (font) rArgs.push("--font", font);
-    if (liveBase) rArgs.push("--live-upload", liveBase, "--channel", slug, "--window-stamp", streamStamp, "--firebase", firebase, "--channel-id", id);
-    else if (liveArchive) rArgs.push("--live-archive", "1", "--channel", slug, "--window-stamp", streamStamp, "--firebase", firebase, "--channel-id", id);
-    if (flag("--dry-run")) rArgs.push("--dry-run");
-    const r = spawnSync(process.execPath, rArgs, { stdio: "inherit", timeout: 5 * 3600 * 1000 });
-    if (r.status === 0) {
-      rendered++;
-      summary.channels.push({ channelId: id, slug, path: slug + "/" + stamp + "/index.m3u8", liveUrl, startAt, expiresAt, notes });
-    } else {
-      failed++;
-      console.error(id + ": renderer failed (exit " + r.status + (r.error ? ", error: " + r.error.message : "") + (r.signal ? ", signal: " + r.signal : "") + ") — continuing with other channels");
+    throw e;
+  }
+}
+
+async function uploadAll(out) {
+  const base = String(UPLOAD).replace(/\/+$/, "");
+  const token = process.env[TOKEN_ENV] || "";
+  const stampUp = opt("--window-stamp", new Date(startAt).toISOString().slice(0, 10).replace(/-/g, "") + "-" + String(Math.floor(startAt / 1000) % 100000));
+  const prefix = channelSlug + "/" + stampUp;
+  const items = [];
+  const playlist = fs.readFileSync(path.join(out, "index.m3u8"), "utf8");
+  const segNames = playlist.split("\n").map((l) => l.trim()).filter((l) => /\.ts$/i.test(l));
+  for (const n of segNames) items.push({ name: n, file: path.join(out, n), type: "video/mp2t" });
+  items.push({ name: "index.m3u8", file: path.join(out, "index.m3u8"), type: "application/vnd.apple.mpegurl" }); // playlist last = atomic switch
+  const keys = [];
+  for (const it of items) {
+    const key = prefix + "/" + it.name;
+    const res = await fetch(base + "/hls/" + key, { method: "PUT", headers: { "Content-Type": it.type, ...(token ? { "X-Upload-Token": token } : {}) }, body: fs.readFileSync(it.file) });
+    if (!res.ok) fail("upload failed for " + key + ": HTTP " + res.status + " " + (await res.text().catch(() => "")).slice(0, 200));
+    keys.push(key);
+    console.log("  uploaded " + key);
+  }
+  // prune the previous window this script uploaded (state file lives in outDir)
+  const stateFile = path.resolve(opt("--state-file", path.join(out, ".cast-hls-state.json")));
+  let prev = [];
+  try { prev = (JSON.parse(fs.readFileSync(stateFile, "utf8")).keys || []); } catch (e) {}
+  if (prev.length && !flag("--keep")) {
+    for (const k of prev.filter((k) => !keys.includes(k))) {
+      try { await fetch(base + "/hls/" + k, { method: "DELETE", headers: token ? { "X-Upload-Token": token } : {} }); console.log("  pruned " + k); } catch (e) {}
     }
   }
-  try { fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2)); } catch (e) {}
-  if (listOnly) {
-    console.log("list-only: " + summary.channels.length + " renderable channel(s), skipped=" + skipped + " summary=" + summaryPath);
+  try { fs.writeFileSync(stateFile, JSON.stringify({ keys, at: new Date().toISOString() }, null, 2)); } catch (e) {}
+  return { url: base + "/hls/" + prefix + "/index.m3u8", keys };
+}
+
+(async () => {
+  console.log("Canal Creator HLS renderer");
+  console.log("window: " + new Date(startAt).toISOString() + " → " + new Date(expiresAt).toISOString() + " (" + totalDur + "s, " + segs.length + " segments, " + W + "x" + H + "@" + FPS + ")");
+  for (const s of segs) console.log("  " + s.airStartISO.slice(11, 19) + "  " + String(s.duration).padStart(6) + "s  " + (s.title || s.src || "slate") + (s._gap ? "  [gap slate]" : "") + (!s.src && !s._gap ? "  [slate]" : ""));
+
+  const intermediates = [];
+  if (!DRY) { fs.mkdirSync(workDir, { recursive: true }); fs.mkdirSync(outDir, { recursive: true }); }
+  await materializeRemoteImages();
+  await checkLiveBase();
+  if (LIVE || LIVE_ARCHIVE) {
+    // Publish a valid (still empty) EVENT playlist immediately so the announced
+    // URL serves a live playlist from the start — players that connect early
+    // poll it instead of failing on a 404 and giving up.
+    if (!DRY) { console.log("publishing initial live playlist to IA..."); await publishLivePlaylist(false); }
+    for (const s of segs) await runStreamingSegment(s);
+    if (!DRY) {
+      await liveUploadChain; // drain background uploads before final publish
+      if (liveUploadError) fail("live upload failed: " + (liveUploadError.message || liveUploadError));
+      await publishLivePlaylist(true);
+      fs.writeFileSync(path.join(outDir, "index.m3u8"), buildLivePlaylist(true));
+      fs.writeFileSync(path.join(outDir, "window.json"), JSON.stringify({
+        title: manifest.title || "", startAt, expiresAt, durationSeconds: totalDur,
+        generatedAt: Date.now(), width: W, height: H, live: true, url: LIVE_URL,
+        segments: segs.map((s) => ({ title: s.title || "", at: s.airStartISO, duration: s.duration })),
+      }, null, 2));
+      if (!KEEP_WORK) { try { fs.rmSync(workDir, { recursive: true, force: true }); } catch (e) {} }
+    }
+    console.log("\ndone (live). Playlist: " + LIVE_URL);
     return;
   }
-  console.log("done: rendered=" + rendered + " skipped=" + skipped + " failed=" + failed + " summary=" + summaryPath);
-  if (rendered === 0) process.exit(1);
-}
+  for (const s of segs) {
+    const inter = path.join(workDir, "seg-" + String(s._index).padStart(3, "0") + ".mp4");
+    intermediates.push(inter);
+    await run("ffmpeg", buildSegmentArgs(s, inter), "segment " + s._index + ": " + (s.title || s.src || "slate"));
+  }
+  const listFile = path.join(workDir, "concat.txt");
+  if (!DRY) fs.writeFileSync(listFile, intermediates.map((f) => "file '" + f.replace(/'/g, "'\\''") + "'").join("\n") + "\n");
+  const gop = Math.max(1, Math.round(FPS * SEG_SEC));
+  const vbNum = (parseFloat(VBIT) || 2500) * (/m/i.test(VBIT) ? 1000 : 1);
+  const finalArgs = ["-y", "-f", "concat", "-safe", "0", "-i", listFile,
+    "-c:v", "libx264", "-preset", PRESET, "-b:v", VBIT, "-maxrate", VBIT, "-bufsize", Math.round(vbNum * 2) + "k",
+    "-g", String(gop), "-keyint_min", String(gop), "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", ABIT, "-ar", "48000", "-ac", "2",
+    "-f", "hls", "-hls_time", String(SEG_SEC), "-hls_playlist_type", "vod", "-hls_flags", "independent_segments",
+    "-hls_segment_filename", path.join(outDir, "%05d.ts"), path.join(outDir, "index.m3u8")];
+  await run("ffmpeg", finalArgs, "concat + HLS mux");
 
-if (isMain()) main().catch((e) => { console.error("render-all-channels: " + (e && e.message ? e.message : String(e))); process.exit(1); });
+  if (!DRY) {
+    // inject EXT-X-PROGRAM-DATE-TIME so IPTV apps / players can place the window in time
+    const plPath = path.join(outDir, "index.m3u8");
+    const lines = fs.readFileSync(plPath, "utf8").split("\n");
+    const outLines = []; let cum = 0, pending = null;
+    for (const l of lines) {
+      const m = l.match(/^#EXTINF:([\d.]+)/);
+      if (m) pending = parseFloat(m[1]);
+      if (l && !l.startsWith("#") && /\.ts$/i.test(l.trim())) {
+        outLines.push("#EXT-X-PROGRAM-DATE-TIME:" + new Date(startAt + cum * 1000).toISOString());
+        cum += pending || SEG_SEC; pending = null;
+      }
+      outLines.push(l);
+    }
+    fs.writeFileSync(plPath, outLines.join("\n"));
+    const windowInfo = {
+      title: manifest.title || "", startAt, expiresAt, durationSeconds: totalDur,
+      generatedAt: Date.now(), width: W, height: H,
+      segments: segs.map((s) => ({ title: s.title || "", at: s.airStartISO, duration: s.duration })),
+    };
+    fs.writeFileSync(path.join(outDir, "window.json"), JSON.stringify(windowInfo, null, 2));
+    if (!KEEP_WORK) { try { fs.rmSync(workDir, { recursive: true, force: true }); } catch (e) {} }
+  }
+
+  let uploaded = null;
+  if (UPLOAD && !DRY) { console.log("uploading to " + UPLOAD + " …"); uploaded = await uploadAll(outDir); }
+  const result = { hls: { url: uploaded ? uploaded.url : path.join(outDir, "index.m3u8"), startAt, expiresAt } };
+  console.log("\ndone. Paste this into the studio's HLS settings (Channel tab):");
+  console.log(JSON.stringify(result, null, 2));
+  if (!uploaded) console.log("note: not uploaded — host the files in " + path.join(outDir, "index.m3u8") + "'s folder with the /hls/ routes (see README) or re-run with --upload.");
+})().catch((e) => fail(e.message || String(e)));
