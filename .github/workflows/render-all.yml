@@ -1,14 +1,21 @@
-# Canal Creator — dynamic all-channel HLS renderer (GitHub Pages, no Cloudflare)
+# Canal Creator — parallel all-channel HLS renderer (GitHub Pages)
 #
 # Copy to `.github/workflows/render-all.yml` in a repo containing
-# render-channel-hls.mjs + render-all-channels.mjs. Unlike the single-channel
-# template, there is NO manifest.json: each run fetches every channel record
-# from Firebase, expands each channel's published manual schedule into a
-# render window, publishes <channelId>/<stamp>/index.m3u8 for all of them to
-# the gh-pages branch, and points each channel's `hls` record at its URL.
+# render-channel-hls.mjs + render-all-channels.mjs (updated versions with
+# --list-only / --start-at support).
+#
+# Unlike the sequential template, this workflow uses three jobs:
+#   prep    — fetch Firebase once, compute the shared render window, and
+#             output the list of renderable channels.
+#   render  — a matrix of parallel runners, one channel each, rendering at
+#             the same time and uploading a per-channel artifact.
+#   publish — merges the artifacts, force-publishes the combined tree to the
+#             gh-pages branch, then PATCHes each channel's Firebase record.
+# Publish still waits for the render matrix, but because channels encode in
+# parallel the total wall-clock time drops roughly by the parallelism.
 # Setup walkthrough: src/tools/README.md ("Dynamic, every channel").
 
-name: Render all channels HLS (dynamic)
+name: Render all channels HLS (dynamic, parallel)
 
 on:
   schedule:
@@ -29,18 +36,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  render-all:
+  prep:
+    name: List renderable channels
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 15
+    outputs:
+      channels: ${{ steps.list.outputs.channels }}
+      startAt: ${{ steps.list.outputs.startAt }}
+      stamp: ${{ steps.list.outputs.stamp }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install ffmpeg + font
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core > /dev/null
-
-      - name: Render every channel from live Firebase data
+      - name: Fetch channels and compute the shared window
+        id: list
         env:
           FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
         run: |
@@ -49,14 +57,143 @@ jobs:
             exit 1
           fi
           node render-all-channels.mjs \
+            --list-only \
             --firebase "$FIREBASE_DB_URL" \
-            --out "$RUNNER_TEMP/publish" \
-            --summary "$RUNNER_TEMP/summary.json" \
+            --summary "$RUNNER_TEMP/prep-summary.json" \
             --hours "${{ inputs.hours || vars.WINDOW_HOURS || '1' }}" \
             --max-height "${{ vars.MAX_HEIGHT || '480' }}" \
             --lead-hours 20 \
-            --only "${{ vars.CHANNELS_ONLY }}" \
+            --only "${{ vars.CHANNELS_ONLY }}"
+          python3 - <<'PY'
+          import datetime, json, os
+          summary = json.load(open(os.environ["RUNNER_TEMP"] + "/prep-summary.json"))
+          channels = [
+              {"id": str(c["channelId"]), "slug": str(c.get("slug") or c["channelId"]), "n": i}
+              for i, c in enumerate(summary.get("channels", []))
+          ]
+          start_iso = datetime.datetime.fromtimestamp(
+              summary["startAt"] / 1000, tz=datetime.timezone.utc
+          ).strftime("%Y-%m-%dT%H:%M:%SZ")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("channels<<CC_CHANNELS_EOF\n")
+              f.write(json.dumps(channels, separators=(",", ":")) + "\n")
+              f.write("CC_CHANNELS_EOF\n")
+              f.write("startAt=" + start_iso + "\n")
+              f.write("stamp=" + str(summary["stamp"]) + "\n")
+          print("renderable channels:", channels)
+          print("window start:", start_iso, "stamp:", summary["stamp"])
+          PY
+
+  render:
+    name: Render ${{ matrix.slug }}
+    needs: prep
+    if: ${{ needs.prep.outputs.channels != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      # How many channels encode at the same time. Raise/lower to taste;
+      # excess jobs simply queue on GitHub's runners.
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJSON(needs.prep.outputs.channels) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg + font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core > /dev/null
+
+      - name: Render this channel
+        env:
+          FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+        run: |
+          node render-all-channels.mjs \
+            --firebase "$FIREBASE_DB_URL" \
+            --only "${{ matrix.id }}" \
+            --start-at "${{ needs.prep.outputs.startAt }}" \
+            --out "$RUNNER_TEMP/publish" \
+            --summary "$RUNNER_TEMP/summary-fragment.json" \
+            --hours "${{ inputs.hours || vars.WINDOW_HOURS || '1' }}" \
+            --max-height "${{ vars.MAX_HEIGHT || '480' }}" \
             --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+
+      - name: Upload rendered channel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hls-${{ matrix.n }}-${{ matrix.slug }}
+          path: |
+            ${{ runner.temp }}/publish/${{ matrix.slug }}/${{ needs.prep.outputs.stamp }}
+            ${{ runner.temp }}/summary-fragment.json
+          if-no-files-found: warn
+          retention-days: 1
+
+  publish:
+    name: Publish merged windows and point channel records
+    needs: [prep, render]
+    # Run even if some render legs failed, as long as prep succeeded and the
+    # workflow was not cancelled: publishing the successful channels is
+    # better than publishing none.
+    if: ${{ !cancelled() && needs.prep.result == 'success' && needs.prep.outputs.channels != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download rendered channel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hls-*
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Merge artifacts into one publish tree
+        env:
+          CC_STAMP: ${{ needs.prep.outputs.stamp }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, sys
+          from pathlib import Path
+
+          run = Path(os.environ["RUNNER_TEMP"])
+          arts = run / "artifacts"
+          final = run / "publish"
+          final.mkdir(parents=True, exist_ok=True)
+          combined = {
+              "startAt": 0,
+              "expiresAt": 0,
+              "stamp": os.environ.get("CC_STAMP", ""),
+              "channels": [],
+          }
+          seen = set()
+          for frag_path in sorted(arts.rglob("summary-fragment.json")):
+              frag = json.loads(frag_path.read_text(encoding="utf-8"))
+              combined["startAt"] = frag.get("startAt", combined["startAt"])
+              combined["expiresAt"] = frag.get("expiresAt", combined["expiresAt"])
+              for ch in frag.get("channels", []):
+                  cid = str(ch.get("channelId") or "")
+                  rel = Path(str(ch.get("path") or "")).parent
+                  if not cid or str(rel) == "." or cid in seen:
+                      continue
+                  src = frag_path.parent / "publish" / rel
+                  if not (src / "index.m3u8").is_file():
+                      src = None
+                      for p in frag_path.parent.rglob("index.m3u8"):
+                          if p.parent.name == rel.name and p.parent.parent.name == rel.parent.name:
+                              src = p.parent
+                              break
+                  if src is None:
+                      print("warning: no rendered folder found for", cid, "in", frag_path.parent)
+                      continue
+                  shutil.copytree(src, final / rel, dirs_exist_ok=True)
+                  combined["channels"].append(ch)
+                  seen.add(cid)
+                  print("merged", cid, "->", str(rel / "index.m3u8"))
+          combined["channels"].sort(key=lambda c: str(c.get("channelId") or ""))
+          if not combined["channels"]:
+              print("::error::No rendered channels were found in the artifacts.")
+              sys.exit(1)
+          (run / "summary.json").write_text(json.dumps(combined, indent=2), encoding="utf-8")
+          print("merged channels:", len(combined["channels"]))
+          PY
 
       - name: Publish all channel windows to gh-pages branch
         uses: JamesIves/github-pages-deploy-action@v4
