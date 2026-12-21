@@ -7,11 +7,12 @@
 #
 # How it works:
 #   prep    — fetch Firebase once, compute the shared window, list channels.
-#   render  — parallel matrix, one runner per channel. Each leg immediately
-#             PATCHes its channel record to the live playlist URL, then
-#             streams encoded HLS chunks to the Internet Archive as they are
+#   render  — parallel matrix, one runner per channel. Each leg streams
+#             encoded HLS chunks to the Internet Archive as they are
 #             produced (chunk, then updated EVENT playlist, repeatedly).
-#             Viewers can join while later chunks are still encoding.
+#             The channel record is pointed at the playlist only once the
+#             first chunk is verifiably being served, so viewers/VLC join
+#             mid-stream instead of failing on a not-yet-live URL.
 #   point   — merges the small summary fragments and PATCHes every channel
 #             again (idempotent) while printing each live URL.
 #
@@ -24,6 +25,12 @@
 # Note a render leg still only streams while its job runs (GitHub job limit
 # ~5.5h); scheduled daily runs start ~20h before the window so chunks are
 # encoded well ahead of playback time.
+# 24/7 mode: set WINDOW_HOURS=8, TILE_HOURS=8, WINDOW_LEAD_HOURS=1 and change
+# the cron below to "23 */8 * * *". Windows then tile back-to-back
+# (00-08, 08-16, 16-24 UTC...); each run announces the next block about a
+# minute in (first chunk visible), hours before it airs, and the watch page
+# switches over automatically at the boundary. An 8h window must encode
+# within the 330-minute leg timeout (needs >~1.5x realtime; observed ~2.3x).
 
 name: Render all channels HLS (live, parallel)
 
@@ -76,7 +83,8 @@ jobs:
             --summary "$RUNNER_TEMP/prep-summary.json" \
             --hours "${{ inputs.hours || vars.WINDOW_HOURS || '1' }}" \
             --max-height "${{ vars.MAX_HEIGHT || '480' }}" \
-            --lead-hours 20 \
+            --lead-hours "${{ vars.WINDOW_LEAD_HOURS || '20' }}" \
+            --tile-hours "${{ vars.TILE_HOURS || '0' }}" \
             --start-at "${{ inputs.start_at }}" \
             --only "${{ vars.CHANNELS_ONLY }}"
           python3 - <<'PY'
