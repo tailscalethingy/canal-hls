@@ -250,7 +250,7 @@ function isMain() {
 
 async function main() {
   const argv = process.argv.slice(2);
-  const VALUE_FLAGS = new Set(["--firebase", "--out", "--summary", "--hours", "--max-height", "--bitrate", "--segment-seconds", "--start-hour", "--lead-hours", "--only", "--font", "--renderer"]);
+  const VALUE_FLAGS = new Set(["--firebase", "--out", "--summary", "--hours", "--max-height", "--bitrate", "--segment-seconds", "--start-hour", "--lead-hours", "--only", "--font", "--renderer", "--start-at"]);
   const opt = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : dflt; };
   const flag = (n) => argv.includes(n);
   const firebase = String(opt("--firebase", process.env.FIREBASE_DB_URL || "")).replace(/\/+$/, "");
@@ -262,11 +262,19 @@ async function main() {
   const leadMs = Math.max(0, Number(opt("--lead-hours", "20")) * 3600 * 1000);
   const only = String(opt("--only", "")).split(",").map((s) => s.trim()).filter(Boolean);
   const publicOnly = flag("--public-only");
+  const listOnly = flag("--list-only");
   const renderer = path.resolve(opt("--renderer", path.join(path.dirname(fileURLToPath(import.meta.url)), "render-channel-hls.mjs")));
 
   const now = Date.now();
-  let startAt = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate(), startHour, 0, 0);
-  while (startAt < now + leadMs) startAt += 86400000;
+  let startAt;
+  const startAtOpt = String(opt("--start-at", "")).trim();
+  if (startAtOpt) {
+    startAt = Date.parse(startAtOpt);
+    if (!isFinite(startAt)) { console.error("render-all-channels: --start-at must be an ISO datetime, e.g. 2026-12-22T06:00:00Z"); process.exit(2); }
+  } else {
+    startAt = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate(), startHour, 0, 0);
+    while (startAt < now + leadMs) startAt += 86400000;
+  }
   const stamp = new Date(startAt).toISOString().slice(0, 10).replace(/-/g, "");
   const expiresAt = startAt + durationSec * 1000;
   console.log("window: " + new Date(startAt).toISOString() + " → " + new Date(expiresAt).toISOString() + " (" + durationSec + "s) stamp " + stamp);
@@ -301,6 +309,10 @@ async function main() {
       continue;
     }
     const slug = slugSafe(id);
+    if (listOnly) {
+      summary.channels.push({ channelId: id, slug, path: slug + "/" + stamp + "/index.m3u8", startAt, expiresAt, notes });
+      continue;
+    }
     const mFile = path.join(manifestDir, slug + ".json");
     fs.writeFileSync(mFile, JSON.stringify(manifest, null, 2));
     const cOut = path.join(outRoot, slug, stamp);
@@ -319,6 +331,10 @@ async function main() {
     }
   }
   try { fs.writeFileSync(summaryPath, JSON.stringify(summary, null, 2)); } catch (e) {}
+  if (listOnly) {
+    console.log("list-only: " + summary.channels.length + " renderable channel(s), skipped=" + skipped + " summary=" + summaryPath);
+    return;
+  }
   console.log("done: rendered=" + rendered + " skipped=" + skipped + " failed=" + failed + " summary=" + summaryPath);
   if (rendered === 0) process.exit(1);
 }
