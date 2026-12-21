@@ -163,6 +163,16 @@ function ensureClockPng(label, fontSize, color) {
   return file;
 }
 
+function stillImageInputArgs(src, duration) {
+  const clean = String(src).split(/[?#]/)[0].toLowerCase();
+  // Animated image formats already carry multiple frames, so use generic
+  // stream looping. Still images (including extensionless CDN URLs, which
+  // FFmpeg otherwise probes as a one-frame png/jpeg demuxer that rejects
+  // "-loop") must be forced through image2, whose loop option repeats them.
+  if (/\.(gif|webp)$/.test(clean)) return ["-stream_loop", "-1", "-t", String(duration), "-i", String(src)];
+  return ["-f", "image2", "-loop", "1", "-framerate", String(FPS), "-t", String(duration), "-i", String(src)];
+}
+
 function buildSegmentArgs(seg, intermediate) {
   const inputs = [];
   let nInputs = 0;
@@ -171,13 +181,13 @@ function buildSegmentArgs(seg, intermediate) {
     const p = probe(String(seg.src));
     hasAudio = !!(p && Array.isArray(p.streams) && p.streams.some((st) => st.codec_type === "audio"));
     if (!p) warn("could not probe " + seg.src + " (assuming it has audio; ffmpeg will say if not)");
-    inputs.push(...(seg.srcStart ? ["-ss", String(seg.srcStart)] : []), "-t", String(seg.duration), "-i", String(seg.src)); nInputs++;
+    inputs.push(...(seg.loop ? ["-stream_loop", "-1"] : []), ...(seg.srcStart ? ["-ss", String(seg.srcStart)] : []), "-t", String(seg.duration), "-i", String(seg.src)); nInputs++;
   } else {
     const col = String(seg.color || "#000000").replace("#", "0x");
     inputs.push("-f", "lavfi", "-i", "color=c=" + col + ":s=" + W + "x" + H + ":r=" + FPS + ":d=" + seg.duration); nInputs++;
   }
   const bugIdx = [];
-  (seg.bugs || []).forEach((b) => { if (b && b.src) { bugIdx.push(nInputs); inputs.push("-loop", "1", "-t", String(seg.duration), "-i", String(b.src)); nInputs++; } });
+  (seg.bugs || []).forEach((b) => { if (b && b.src) { bugIdx.push(nInputs); inputs.push(...stillImageInputArgs(b.src, seg.duration)); nInputs++; } });
   const clockMins = clockMinutesFor(seg);
   if (clockMins === null) warn("segment " + seg._index + ": clock skipped (too many minutes in one segment)");
   const clockIdx = [];
@@ -185,7 +195,7 @@ function buildSegmentArgs(seg, intermediate) {
     const fsPx = Math.max(10, Math.round(Number((manifest.clock || {}).fontSize) || H * 0.045));
     for (const m of clockMins) {
       const png = ensureClockPng(m.label, fsPx, (manifest.clock || {}).color);
-      if (png) { m._input = nInputs; clockIdx.push(m); inputs.push("-loop", "1", "-t", String(seg.duration), "-i", png); nInputs++; }
+      if (png) { m._input = nInputs; clockIdx.push(m); inputs.push(...stillImageInputArgs(png, seg.duration)); nInputs++; }
     }
   }
   let anullIdx = -1;
