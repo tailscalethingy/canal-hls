@@ -348,6 +348,15 @@ function liveHeaders(type) {
   const token = process.env[TOKEN_ENV] || "";
   return { "Content-Type": type, ...(token ? { "X-Upload-Token": token } : {}) };
 }
+async function putFetch(url, opts) {
+  // IA PUTs can stall indefinitely; without a timeout the retry logic never
+  // engages and the leg hangs silently after "live announce armed".
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), 30000);
+  try { return await fetch(url, { ...opts, signal: c.signal }); }
+  catch (e) { if (e && e.name === "AbortError") { const err = new Error("PUT timed out after 30s: " + url); err.status = 0; throw err; } throw e; }
+  finally { clearTimeout(t); }
+}
 async function putLive(key, body, type) {
   if (LIVE_ARCHIVE) {
     const access = process.env.IA_ACCESS_KEY || "";
@@ -357,7 +366,7 @@ async function putLive(key, body, type) {
     // IA S3-like API: PUT straight to s3.us.archive.org/<item>/<file> with
     // "Authorization: LOW <access>:<secret>". (archive.org/upload/... 307s
     // to a storage node and fetch strips Authorization on redirect.)
-    const res = await fetch("https://s3.us.archive.org/" + LIVE_ID + "/" + file, {
+    const res = await putFetch("https://s3.us.archive.org/" + LIVE_ID + "/" + file, {
       method: "PUT",
       headers: {
         "Authorization": "LOW " + access + ":" + secret,
@@ -380,7 +389,7 @@ async function putLive(key, body, type) {
     }
     return res;
   }
-  const res = await fetch(LIVE + "/hls/" + key, { method: "PUT", headers: liveHeaders(type), body });
+  const res = await putFetch(LIVE + "/hls/" + key, { method: "PUT", headers: liveHeaders(type), body });
   if (!res.ok) {
     const txt = await res.text().catch(() => "");
     const err = new Error("PUT /hls/" + key + " HTTP " + res.status + " " + txt.slice(0, 200));
@@ -612,7 +621,7 @@ function parseProgPlaylist(file) {
   }
   return out;
 }
-async function runStreamingSegment(seg) {
+async function runStreamingSegment(seg, _slateFallback = false) {
   const label = "segment " + seg._index + ": " + (seg.title || seg.src || "slate") + " (live)";
   const tmpDir = path.join(workDir, "stream-" + seg._index);
   const args = buildSegmentArgs(seg, null, tmpDir);
@@ -643,7 +652,7 @@ async function runStreamingSegment(seg) {
       if (now - lastWarn > 15000) { warn("live enqueue retrying (" + e.message + ")"); lastWarn = now; }
     }
   };
-  await new Promise((resolve, reject) => {
+  try { await new Promise((resolve, reject) => {
     const p = spawn("ffmpeg", args, { stdio: ["ignore", "inherit", "inherit"] });
     const timer = setInterval(pump, 700);
     p.on("error", (e) => { clearInterval(timer); reject(new Error("ffmpeg failed to start (" + e.message + ")")); });
@@ -665,7 +674,19 @@ async function runStreamingSegment(seg) {
         resolve(0);
       } catch (e) { reject(e); }
     });
-  });
+  }); } catch (e) {
+    // Dead/unreachable source (e.g. bumper URL now 404s): if ffmpeg died
+    // before producing/enqueueing any chunk, substitute a slate for this
+    // segment — same duration, so the timeline stays aligned — instead of
+    // killing the whole channel leg.
+    if (!_slateFallback && seg.src && enqueued === 0) {
+      warn(label + " failed (" + e.message + ") — substituting a slate for this segment and continuing (check the source URL: " + seg.src + ")");
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* start clean */ }
+      await runStreamingSegment({ ...seg, src: null, loop: false, _slateFallback: true });
+      return;
+    }
+    throw e;
+  }
 }
 
 async function uploadAll(out) {
@@ -712,7 +733,7 @@ async function uploadAll(out) {
     // Publish a valid (still empty) EVENT playlist immediately so the announced
     // URL serves a live playlist from the start — players that connect early
     // poll it instead of failing on a 404 and giving up.
-    if (!DRY) await publishLivePlaylist(false);
+    if (!DRY) { console.log("publishing initial live playlist to IA..."); await publishLivePlaylist(false); }
     for (const s of segs) await runStreamingSegment(s);
     if (!DRY) {
       await liveUploadChain; // drain background uploads before final publish
