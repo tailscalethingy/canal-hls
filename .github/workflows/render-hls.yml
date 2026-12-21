@@ -1,0 +1,91 @@
+# Canal Creator — scheduled HLS renderer, GitHub Pages variant (no Cloudflare)
+#
+# Copy to `.github/workflows/render-hls.yml` in a repo containing
+# render-channel-hls.mjs + manifest.json. Difference from the Worker variant:
+# no --upload and no secrets — the rendered folder is force-published as a
+# single-commit `gh-pages` branch, and the channel record is pointed at
+# https://<owner>.github.io/<repo>/<stamp>/index.m3u8
+# After the first run, enable Settings > Pages > Deploy from branch
+# `gh-pages` / (root). Walkthrough + limits: src/tools/README.md.
+
+name: Render channel HLS window (GitHub Pages)
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      start_at:
+        description: "Window start (ISO UTC). Leave blank for tomorrow 06:00 UTC."
+        required: false
+        default: ""
+
+permissions:
+  contents: write # the deploy action pushes the gh-pages branch
+
+concurrency:
+  group: render-hls-pages
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg + font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core > /dev/null
+
+      - name: Compute window start + stamp
+        id: window
+        shell: bash
+        run: |
+          START="${{ inputs.start_at }}"
+          if [ -z "$START" ]; then
+            START=$(date -u -d 'tomorrow 06:00:00' +%Y-%m-%dT%H:%M:%SZ)
+          fi
+          STAMP=$(date -u -d "$START" +%Y%m%d)
+          echo "start=$START" >> "$GITHUB_OUTPUT"
+          echo "stamp=$STAMP" >> "$GITHUB_OUTPUT"
+          echo "Rendering window starting $START (stamp $STAMP)"
+
+      - name: Render HLS window (local folder, no upload)
+        run: |
+          node render-channel-hls.mjs manifest.json \
+            --start-at "${{ steps.window.outputs.start }}" \
+            --out "$RUNNER_TEMP/publish/${{ steps.window.outputs.stamp }}" \
+            --font /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+
+      - name: Publish window to gh-pages branch
+        uses: JamesIves/github-pages-deploy-action@v4
+        with:
+          folder: ${{ runner.temp }}/publish
+          branch: gh-pages
+          clean: true
+          single-commit: true
+
+      - name: Point the channel record at the new window
+        continue-on-error: true # manual fallback: paste the pages URL in the studio
+        if: ${{ vars.FIREBASE_DB_URL != '' && vars.CHANNEL_ID != '' }}
+        env:
+          FIREBASE_DB_URL: ${{ vars.FIREBASE_DB_URL }}
+          CHANNEL_ID: ${{ vars.CHANNEL_ID }}
+          WINDOW_JSON: ${{ runner.temp }}/publish/${{ steps.window.outputs.stamp }}/window.json
+          STAMP: ${{ steps.window.outputs.stamp }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          info = json.load(open(os.environ["WINDOW_JSON"]))
+          db = os.environ["FIREBASE_DB_URL"].rstrip("/")
+          cid = os.environ["CHANNEL_ID"]
+          owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "").lower()
+          repo = os.environ.get("GITHUB_REPOSITORY", "/").split("/", 1)[-1]
+          url = "https://" + owner + ".github.io/" + repo + "/" + os.environ["STAMP"] + "/index.m3u8"
+          payload = json.dumps({"url": url, "startAt": info["startAt"], "expiresAt": info["expiresAt"]}).encode()
+          req = urllib.request.Request(db + "/channels/" + cid + "/hls.json", data=payload, method="PATCH", headers={"Content-Type": "application/json"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("channel", cid, "now points at", url, "HTTP", r.status)
+          PY
