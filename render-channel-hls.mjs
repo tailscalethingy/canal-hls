@@ -420,7 +420,7 @@ async function verifyLiveWorker() {
           if (r.ok && (await r.text()).includes(want)) { seen = true; break; }
         } catch (e) { /* keep polling */ }
         if (liveVerifyWant !== want) break;
-        await new Promise((res) => setTimeout(res, 3000));
+        await new Promise((res) => setTimeout(res, 6000));
       }
       const lag = Math.round((Date.now() - t0) / 1000);
       if (seen && lag >= 20) console.log("  note: players can now see " + want + " (IA took ~" + lag + "s to serve the playlist update)");
@@ -471,7 +471,7 @@ async function announceLiveReady() {
   liveAnnounced = true;
   const name = liveEntries.length ? liveEntries[liveEntries.length - 1].name : "";
   const t0 = Date.now();
-  let seen = false, seenVia = "", lastProgress = 0, round = 0;
+  let seen = false, seenVia = "", lastProgress = 0, round = 0, chunkAgree = 0;
   let pDl = "?", pPl = "?", pChunk = "?", pMeta = "?";
   console.log("live announce: polling player URL until first chunk is served" + (name ? " (" + name + ")" : ""));
   while (Date.now() - t0 < 600000) {
@@ -502,20 +502,39 @@ async function announceLiveReady() {
             }
           }
         } catch (e) { pPl = "err " + e.message; }
-        if (round % 5 === 1 && liveDirectBase) { // chunk probe every ~15s (Range may be ignored) — diagnostic only
+        if (round % 3 === 1 && liveDirectBase) { // chunk probes every ~15s (Range may be ignored)
+          let directOk = false;
           try {
             const r3 = await fetch(liveDirectBase + "/" + name, { headers: { "User-Agent": "CanalCreator-HLS/1.0", Range: "bytes=0-0" } });
-            pChunk = "HTTP " + r3.status;
-          } catch (e) { pChunk = "err " + e.message; }
+            directOk = r3.ok || r3.status === 206;
+            pChunk = "direct HTTP " + r3.status;
+          } catch (e) { pChunk = "direct err " + e.message; }
+          try {
+            const r4 = await fetch("https://archive.org/download/" + LIVE_ID + "/" + name, { headers: { "User-Agent": "CanalCreator-HLS/1.0", Range: "bytes=0-0" } });
+            pChunk += " / download HTTP " + r4.status;
+          } catch (e) { pChunk += " / download err " + e.message; }
+          // Fallback signal: IA throttles playlist fetches from runner IPs
+          // (403s, observed minutes into polling) while chunk files serve
+          // fine. If the chunk file is on the item server AND IA metadata
+          // lists it, in two consecutive probes, announce the download URL —
+          // players on residential IPs are not throttled the same way.
+          // (A fetched playlist containing the chunk is still preferred and
+          // checked every round above.)
+          if (directOk && liveMetaFiles.includes(name)) chunkAgree++;
+          else chunkAgree = 0;
+          if (chunkAgree >= 2) { seen = true; seenVia = "chunk file + metadata (playlist probes throttled)"; break; }
         }
       }
     }
     const elapsed = Date.now() - t0;
     if (elapsed - lastProgress >= 60000) {
       lastProgress = elapsed;
-      console.log("  live announce: still waiting for " + (name || "(playlist)") + " (" + Math.round(elapsed / 1000) + "s) [player URL: " + pDl + "; direct playlist: " + pPl + "; direct chunk: " + pChunk + "; metadata: " + pMeta + "]");
+      console.log("  live announce: still waiting for " + (name || "(playlist)") + " (" + Math.round(elapsed / 1000) + "s) [download playlist: " + pDl + "; direct playlist: " + pPl + "; chunk: " + pChunk + "; metadata: " + pMeta + "]");
     }
-    await new Promise((res) => setTimeout(res, 3000));
+    // Back off hard when IA is throttling playlist fetches (403/429/503):
+    // hammering every few seconds only extends the throttle.
+    const throttled = /^HTTP (403|429|503)/.test(pDl) && /^HTTP (403|429|503)/.test(pPl);
+    await new Promise((res) => setTimeout(res, throttled ? 15000 : 5000));
   }
   const waited = Math.round((Date.now() - t0) / 1000);
   if (!seen) console.log("  WARNING: first chunk " + (name || "") + " still not visible at the player URL after " + waited + "s — announcing anyway (IA serving lag; the workflow point job re-PATCHes at the end)");
