@@ -61,6 +61,16 @@ const LIVE_BUFFER_CHUNKS = Math.max(1, parseInt(opt("--live-buffer-chunks", proc
 // players behind the edge lose segments.
 const LIVE_SLIDING = Math.max(0, parseInt(opt("--live-sliding-chunks", process.env.HLS_LIVE_SLIDING_CHUNKS || "0"), 10) || 0);
 
+// v2 (upload-rate fix): Archive.org rationing is per-PUT-request ("503
+// SlowDown: bucket_tasks_queued exceeds rationed amount"), and run #37 showed
+// PUTting chunk+playlist per segment across 4 parallel legs collapses the
+// whole run. The playlist only needs refreshing every few chunks (players
+// poll anyway), so publish it every LIVE_PUBLISH_EVERY chunks — and always at
+// a segment boundary (see enqueueOne), at the announce threshold, and for the
+// initial/final playlists. With 30s segments that is one playlist PUT per
+// 150s of content per leg; chunk PUTs are unchanged.
+const LIVE_PUBLISH_EVERY = Math.max(1, parseInt(opt("--live-publish-every", process.env.HLS_LIVE_PUBLISH_EVERY || "5"), 10) || 5);
+
 function fail(msg) { console.error("render-channel-hls: " + msg); process.exit(1); }
 function warn(msg) { console.warn("warning: " + msg); }
 if (!manifestPath) fail("usage: node render-channel-hls.mjs <manifest.json> [--out DIR] [--dry-run] [--upload URL --channel ID]");
@@ -121,7 +131,7 @@ let liveUploadError = null;
 // idling with the encoder stopped while the previous segment's backlog
 // uploads. item = {local, duration, discontinuity, entry?}; duration may be
 // corrected by the segment-close handler before/after the entry is created.
-function enqueueLiveUpload(item) {
+function enqueueLiveUpload(item, forcePublish = false) {
   const task = async () => {
     const name = (LIVE_UNIQUE_CHUNKS ? LIVE_STAMP + "-" : "") + String(liveNextChunk).padStart(5, "0") + ".ts";
     const entry = { name, duration: item.duration || SEG_SEC, discontinuity: !!item.discontinuity };
@@ -129,7 +139,10 @@ function enqueueLiveUpload(item) {
     item.entry = entry;
     liveEntries.push(entry);
     liveNextChunk++;
-    await publishLivePlaylist(false);
+    // Playlist PUTs are the rationed resource: publish every
+    // LIVE_PUBLISH_EVERY chunks, when the caller marks a segment end, or at
+    // the announce threshold (so publishLivePlaylist's announce check runs).
+    if (forcePublish || liveEntries.length % LIVE_PUBLISH_EVERY === 0 || liveEntries.length === LIVE_BUFFER_CHUNKS) await publishLivePlaylist(false);
     console.log("  live uploaded " + name);
   };
   liveUploadChain = liveUploadChain.then(task).catch((e) => { if (!liveUploadError) liveUploadError = e; });
@@ -655,10 +668,10 @@ async function runStreamingSegment(seg, _slateFallback = false) {
         .sort((a, b) => parseInt(a, 10) - parseInt(b, 10)).map((n) => path.join(tmpDir, n));
     } catch (e) { return []; }
   };
-  const enqueueOne = (local, k) => {
+  const enqueueOne = (local, k, forcePublish = false) => {
     const item = { local, duration: SEG_SEC, discontinuity: k === 0 && seg._index > 0 };
     segItems.push(item);
-    enqueueLiveUpload(item);
+    enqueueLiveUpload(item, forcePublish);
     enqueued++;
   };
   const pump = () => { // enqueue closed chunks only; uploads drain in background
@@ -680,7 +693,7 @@ async function runStreamingSegment(seg, _slateFallback = false) {
       if (code !== 0) return reject(new Error(label + " failed with exit code " + code));
       try {
         const files = listChunks();
-        while (enqueued < files.length) enqueueOne(files[enqueued], enqueued);
+        while (enqueued < files.length) enqueueOne(files[enqueued], enqueued, enqueued === files.length - 1); // segment end forces a playlist publish
         const prog = parseProgPlaylist(path.join(tmpDir, "prog.m3u8"));
         prog.forEach((pe, k) => {
           const item = segItems[k];
@@ -752,7 +765,18 @@ async function uploadAll(out) {
     // Publish a valid (still empty) EVENT playlist immediately so the announced
     // URL serves a live playlist from the start — players that connect early
     // poll it instead of failing on a 404 and giving up.
-    if (!DRY) { console.log("publishing initial live playlist to IA..."); await publishLivePlaylist(false); }
+    if (!DRY) {
+      // v2: non-fatal + background. Awaiting this used to kill the leg when IA
+      // returned 503 SlowDown through all startup retries (run #37,
+      // cbbc-innit). Enqueue it at the head of the upload queue instead:
+      // retries continue there, encoding starts immediately, and the first
+      // chunk publish covers the playlist if this one ultimately fails.
+      console.log("publishing initial live playlist to IA (in the background upload queue)...");
+      liveUploadChain = liveUploadChain.then(async () => {
+        try { await publishLivePlaylist(false); }
+        catch (e) { warn("initial playlist publish failed (" + (e.message || e) + ") — continuing; later chunk publishes retry the playlist"); }
+      });
+    }
     for (const s of segs) await runStreamingSegment(s);
     if (!DRY) {
       await liveUploadChain; // drain background uploads before final publish
